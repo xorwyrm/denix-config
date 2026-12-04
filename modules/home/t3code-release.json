@@ -1,6 +1,6 @@
 {
-  "version": "0.1.14-nightly.20261204.5690.personal.2",
-  "appImageHash": "sha256-IB4DMKRPMS3EUwi5MYEBtJwsfiHzSOYcqj67lE9MLLs=",
+  "version": "0.1.14-nightly.20261204.5690.personal.3",
+  "appImageHash": "sha256-M+gTMj4OUWvpe6FnvKOOpAd5xri3wQWn8vRqTIa6FFc=",
   "appImageName": "T3-Code-x86_64.AppImage",
   "repository": "skulldorged/t3code",
   "tagPrefix": "personal-v"
