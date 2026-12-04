@@ -319,6 +319,8 @@ source_digest="$(printf '%s\n%s\n' "$main_sha" "$overlay_shas_json" | sha256sum 
 merge_incident_key="merge-conflict:${origin_sha}:${source_digest}"
 if health_has_incident "$merge_incident_key"; then
   log "The same source merge is still blocked; suppressing a repeated failed run."
+  # A conflict waits before it calls an agent, so a later run may be the one to send it.
+  node "$script_dir/alert.mjs" "$health_file" || true
   exit 0
 fi
 

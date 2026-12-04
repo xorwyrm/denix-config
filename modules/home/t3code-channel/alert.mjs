@@ -7,6 +7,11 @@
 // in ~/.config/t3code-channel/alert.json, outside the repo and hidden from
 // the agent sandbox; requests carry an HMAC-SHA256 signature, since what
 // they say becomes instructions for an agent.
+//
+// An upstream merge conflict waits six hours before it alerts, so the
+// conflicts upstream adds in that time go to one agent instead of several.
+// The updater runs every three hours, so the run nearest the six-hour mark
+// sends it; a later timer run reaches here even if upstream hasn't moved.
 
 import { createHmac } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -19,9 +24,14 @@ const configPath = path.join(os.homedir(), ".config/t3code-channel/alert.json");
 const stateDir = process.env.T3CODE_CHANNEL_STATE_DIR ?? path.join(os.homedir(), ".local/state/t3code-channel");
 const alertedPath = path.join(stateDir, "alerted.json");
 const quietMs = 6 * 3600 * 1000;
+const conflictSincePath = path.join(stateDir, "conflict-since.json");
+const conflictWaitMs = 6 * 3600 * 1000;
+// Timer runs start up to ten minutes late, so a run just short of six hours counts.
+const timerSlackMs = 15 * 60 * 1000;
 
 if (mode === "--resolved") {
   fs.rmSync(alertedPath, { force: true });
+  fs.rmSync(conflictSincePath, { force: true });
   process.exit(0);
 }
 
@@ -46,6 +56,21 @@ const alerted = readJson(alertedPath);
 if (alerted && Date.now() - Date.parse(alerted.at) < quietMs) {
   console.log(`An agent was already alerted at ${alerted.at}; not alerting again until a run succeeds.`);
   process.exit(0);
+}
+if (incident.startsWith("merge-conflict:")) {
+  let since = readJson(conflictSincePath)?.at;
+  if (!Number.isFinite(Date.parse(since))) {
+    since = new Date().toISOString();
+    fs.writeFileSync(conflictSincePath, `${JSON.stringify({ at: since })}\n`);
+  }
+  const waitedMs = Date.now() - Date.parse(since);
+  if (waitedMs < conflictWaitMs - timerSlackMs) {
+    const remaining = Math.ceil((conflictWaitMs - waitedMs) / 60000);
+    console.log(`Upstream has conflicted since ${since}; alerting an agent in about ${remaining} minutes.`);
+    process.exit(0);
+  }
+} else {
+  fs.rmSync(conflictSincePath, { force: true });
 }
 
 let log = "";
