@@ -1,0 +1,148 @@
+[tack]
+recomposable = true
+
+[shorturls]
+xor = "github:xorwyrm/{path}"
+
+[all_follow]
+flake-utils = ["utils"]
+home-manager = "home-manager"
+nix-darwin = "nix-darwin"
+nixpkgs = "nixpkgs"
+nixpkgs-lib = "nixpkgs-lib"
+treefmt-nix = "treefmt-nix"
+
+[groups.fish]
+type = "fetch"
+
+[inputs]
+
+# Core frameworks
+[inputs.nixpkgs]
+url = "github:nixos/nixpkgs/nixos-unstable"
+
+[inputs.home-manager]
+url = "github:nix-community/home-manager/master"
+
+[inputs.nix-darwin]
+url = "github:nix-darwin/nix-darwin/master"
+
+[inputs.denix]
+url = "github:yunfachi/denix"
+
+[inputs.treefmt-nix]
+url = "github:numtide/treefmt-nix"
+
+# System modules
+[inputs.system.cua]
+exclude_follow = ["nixpkgs"]
+url = "github:trycua/cua/cua-driver-rs-v0.21.0"
+
+[inputs.system.disko]
+url = "github:nix-community/disko"
+
+[inputs.system.impermanence]
+url = "github:nix-community/impermanence"
+
+# Not following our nixpkgs so lzbt-systemd and the UEFI stub hit nix-community.cachix.org.
+[inputs.system.lanzaboote]
+exclude_follow = ["nixpkgs"]
+url = "github:nix-community/lanzaboote"
+
+[inputs.system.nix-index-database]
+url = "github:nix-community/nix-index-database"
+
+[inputs.system.sops-nix]
+url = "github:Mic92/sops-nix"
+
+# Desktop & theming
+# Not following our nixpkgs so Catppuccin ports (especially catppuccin-cursors)
+# hit catppuccin.cachix.org instead of rebuilding locally on every nixpkgs bump.
+[inputs.desktop.catppuccin]
+exclude_follow = ["nixpkgs"]
+url = "github:catppuccin/nix"
+
+[inputs.desktop.hyprglass]
+type = "fetch"
+url = "github:hyprnux/hyprglass"
+
+# Not following our nixpkgs so Hyprland and its ecosystem hit hyprland.cachix.org.
+[inputs.desktop.hyprland]
+exclude_follow = ["nixpkgs"]
+url = "github:hyprwm/Hyprland"
+
+[inputs.desktop.nautilus-my-computer]
+dir = "packaging/nix"
+url = "github:yannmasoch/nautilus-my-computer"
+
+[inputs.desktop.nix-colors]
+url = "github:Misterio77/nix-colors"
+
+[inputs.desktop.quickshell]
+url = "git+https://git.outfoxxed.me/outfoxxed/quickshell"
+
+[inputs.desktop.snappy-switcher]
+url = "xor:snappy-switcher/feature/window-previews"
+
+[inputs.desktop.t3code-flake]
+url = "github:omarcresp/t3code-flake"
+
+# Fish plugins
+[inputs.fish.bang-bang]
+url = "github:oh-my-fish/plugin-bang-bang"
+
+[inputs.fish.fish-git-abbr]
+url = "xor:fish-git-abbr/patch-1"
+
+[inputs.fish.license]
+url = "github:oh-my-fish/plugin-license"
+
+[inputs.fish.replay-fish]
+url = "github:jorgebucaran/replay.fish"
+
+# Draconis++
+[inputs.draconis.draconisplusplus]
+url = "xor:draconisplusplus-monorepo"
+
+[inputs.draconis.draconisplusplus-plugin-lab]
+follows = { draconisplusplus = "draconisplusplus" }
+url = "xor:draconisplusplus-plugin-lab"
+
+[inputs.draconis.draconisplusplus-plugins]
+follows = { draconisplusplus = "draconisplusplus" }
+url = "xor:draconisplusplus-plugins"
+
+# Apps & sources
+[inputs.apps.difftastic-src]
+type = "fetch"
+url = "xor:difftastic"
+
+# Not following our nixpkgs so release builds hit grimoire.cachix.org.
+[inputs.apps.grimoire]
+exclude_follow = ["nixpkgs"]
+url = "github:Slush97/grimoire/stable"
+
+[inputs.apps.jellyfin-src]
+type = "fetch"
+url = "xor:jellyfin"
+
+[inputs.apps.jellyfin-web-src]
+type = "fetch"
+url = "github:jellyfin/jellyfin-web"
+
+[inputs.apps.nixvim]
+exclude_follow = ["nixpkgs"]
+url = "xor:nixvim-new"
+
+# Host-specific services
+# Tangled's own flake, for the knot on argo. Not following our nixpkgs:
+# its Rust build is pinned to the nixpkgs it's tested against.
+# tangled.org redirects git to whichever knot hosts the repository;
+# the tangled.org address is kept since it survives the repository moving.
+[inputs.services.tangled]
+exclude_follow = ["nixpkgs"]
+omit_inputs = ["flake-compat", "hydrant", "hydrant-dev", "microvm"]
+url = "git+https://tangled.org/did:plc:j5hmlfdrwkvtxm7cjmu7j2is"
+
+[inputs.services.trmnl-fleet]
+url = "xor:trmnl-fleet"

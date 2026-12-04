@@ -1,0 +1,5 @@
+.claude/
+.direnv/
+.DS_Store
+.flake_in_nix_hash
+.luarc.json

@@ -1,0 +1,38 @@
+--- a/src/wayland/hyprland/ipc/workspace.cpp
++++ b/src/wayland/hyprland/ipc/workspace.cpp
+@@ -3,6 +3,7 @@
+ #include <utility>
+ 
+ #include <qcontainerfwd.h>
++#include <qhash.h>
+ #include <qobject.h>
+ #include <qproperty.h>
+ #include <qtmetamacros.h>
+@@ -21,10 +22,24 @@
+ 	Qt::beginPropertyUpdateGroup();
+ 
+ 	this->bId.setBinding([this] {
++		auto address = this->bAddress.value();
++
+ 		auto idOk = false;
+-		auto id = this->bAddress.value().toInt(&idOk);
+-		if (!idOk) id = -1;
+-		return id;
++		auto id = address.toInt(&idOk);
++		if (idOk) return id;
++
++		// Upstream collapses every named and special workspace to -1, but
++		// consumers still key workspaces by id, so they would all alias each
++		// other. Allocate a stable negative id per address instead.
++		if (address.isEmpty()) return -1;
++
++		static QHash<QString, qint32> ids;
++		auto it = ids.constFind(address);
++		if (it != ids.cend()) return it.value();
++
++		auto next = -1000000 - static_cast<qint32>(ids.size());
++		ids.insert(address, next);
++		return next;
+ 	});
+ 
+ 	this->bActive.setBinding([this] {

@@ -1,0 +1,195 @@
+--- a/src/config/model.rs
++++ b/src/config/model.rs
+@@ -966,6 +966,9 @@
+     pub prompt_new_tab_name: bool,
+     /// Ask for a workspace name before interactive creation. Default: false.
+     pub prompt_new_workspace_name: bool,
++    /// Optional shell command that replaces interactive workspace creation.
++    /// The command runs in a popup for keyboard, sidebar, and mobile actions.
++    pub new_workspace_command: String,
+     /// Draw borders around split panes. auto draws them only for split panes,
+     /// always also frames a lone pane (only while pane_outer_borders is
+     /// enabled, since every edge of a lone pane is an outer edge), off
+@@ -1213,6 +1216,7 @@
+             confirm_close: true,
+             prompt_new_tab_name: true,
+             prompt_new_workspace_name: false,
++            new_workspace_command: String::new(),
+             pane_borders: PaneBordersConfig::Auto,
+             pane_outer_borders: true,
+             pane_scrollbars: true,
+--- a/src/config/keybinds.rs
++++ b/src/config/keybinds.rs
+@@ -13,6 +13,14 @@
+ /// Built-in prefix used when `keys.prefix` is unset or invalid.
+ pub(crate) const DEFAULT_PREFIX: KeyCombo = (KeyCode::Char('b'), KeyModifiers::CONTROL);
+ 
++/// Reserved label for the custom command synthesized from
++/// `ui.new_workspace_command`. It carries no key of its own, so the client
++/// finds it in the endpoint command manifest by this label instead.
++pub const NEW_WORKSPACE_COMMAND_LABEL: &str = "__new_workspace_command";
++
++/// Popup geometry for the synthesized `ui.new_workspace_command`.
++const NEW_WORKSPACE_COMMAND_SIZE: PopupSize = PopupSize::Percent(70);
++
+ #[derive(Debug, Clone)]
+ pub struct LiveKeybindConfig {
+     /// Every configured prefix key. The first entry is the primary prefix used
+@@ -855,6 +863,29 @@
+             height,
+         });
+     }
++
++    append_new_workspace_command(config, keybinds);
++}
++
++/// `ui.new_workspace_command` replaces interactive workspace creation with a
++/// popup. It is registered as a keyless custom command so the endpoint owns
++/// execution and every New Workspace entry point - keybinding, sidebar, and
++/// mobile - reaches the same picker through the command manifest.
++fn append_new_workspace_command(config: &Config, keybinds: &mut Keybinds) {
++    let command = config.ui.new_workspace_command.trim();
++    if command.is_empty() {
++        return;
++    }
++
++    keybinds.custom_commands.push(CustomCommandKeybind {
++        bindings: ActionKeybinds::default(),
++        label: NEW_WORKSPACE_COMMAND_LABEL.to_string(),
++        command: command.to_string(),
++        action: CustomCommandAction::Popup,
++        description: Some("new workspace picker".to_string()),
++        width: Some(NEW_WORKSPACE_COMMAND_SIZE),
++        height: Some(NEW_WORKSPACE_COMMAND_SIZE),
++    });
+ }
+ 
+ fn parse_action_bindings(
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -19,7 +19,7 @@
+     keybinds::{
+         format_prefix_combos, normalize_key_combo, terminal_key_matches_combo, ActionKeybinds,
+         BindingConfig, CommandKeybindConfig, CustomCommandAction, CustomCommandKeybind,
+-        IndexedKeybind, KeyCombo, Keybinds, LiveKeybindConfig,
++        IndexedKeybind, KeyCombo, Keybinds, LiveKeybindConfig, NEW_WORKSPACE_COMMAND_LABEL,
+     },
+     model::{
+         validated_sidebar_bounds, AgentPanelSortConfig, Config, ConfigReloadReport,
+--- a/src/input/keybind_help.rs
++++ b/src/input/keybind_help.rs
+@@ -206,24 +206,26 @@
+         ),
+     ];
+ 
+-    if !keybinds.custom_commands.is_empty() {
+-        groups.push((
+-            "custom",
+-            keybinds
+-                .custom_commands
+-                .iter()
+-                .map(|binding| {
+-                    (
+-                        binding.label.clone(),
+-                        binding
+-                            .description
+-                            .clone()
+-                            .map(Cow::Owned)
+-                            .unwrap_or(Cow::Borrowed("custom command")),
+-                    )
+-                })
+-                .collect(),
+-        ));
++    // The command synthesized from ui.new_workspace_command is reached through
++    // the New Workspace action rather than a key of its own, so it has no
++    // binding to list here.
++    let custom: Vec<_> = keybinds
++        .custom_commands
++        .iter()
++        .filter(|binding| binding.label != crate::config::NEW_WORKSPACE_COMMAND_LABEL)
++        .map(|binding| {
++            (
++                binding.label.clone(),
++                binding
++                    .description
++                    .clone()
++                    .map(Cow::Owned)
++                    .unwrap_or(Cow::Borrowed("custom command")),
++            )
++        })
++        .collect();
++    if !custom.is_empty() {
++        groups.push(("custom", custom));
+     }
+     groups
+ }
+--- a/src/client/shell/actions.rs
++++ b/src/client/shell/actions.rs
+@@ -81,6 +81,10 @@
+                     return;
+                 }
+                 if action == crate::input::KeybindAction::NewWorkspace {
++                    if self.invoke_new_workspace_command(outcome) {
++                        outcome.repaint = true;
++                        return;
++                    }
+                     if self.config.prompt_new_workspace_name {
+                         self.open_new_workspace_overlay();
+                     } else {
+@@ -352,6 +356,43 @@
+         true
+     }
+ 
++    /// Invoke the popup synthesized from `ui.new_workspace_command` instead of
++    /// creating a workspace directly. Returns false when no such command is
++    /// configured, or when nothing is focused yet, so the caller falls back to
++    /// the built-in creation path.
++    pub(super) fn invoke_new_workspace_command(&mut self, outcome: &mut ClientShellInput) -> bool {
++        let Some(params) = self.snapshot.as_deref().and_then(|snapshot| {
++            let command = snapshot.commands.iter().find(|candidate| {
++                candidate.binding_label == crate::config::NEW_WORKSPACE_COMMAND_LABEL
++                    && candidate.action == crate::protocol::ClientShellCommandAction::Popup
++            })?;
++            // A popup is drawn over the focused workspace, so the first
++            // workspace of a session is still created without the picker.
++            snapshot.focused_workspace_id.as_ref()?;
++            Some(crate::api::schema::CommandInvokeParams {
++                command_id: command.command_id.clone(),
++                workspace_id: snapshot.focused_workspace_id.clone(),
++                tab_id: snapshot.focused_tab_id.clone(),
++                pane_id: snapshot.focused_pane_id.clone(),
++                selection: None,
++            })
++        }) else {
++            return false;
++        };
++
++        self.popup_pending = true;
++        self.popup_pending_deadline = None;
++        if !self.push_endpoint_method_with_kind(
++            crate::api::schema::Method::CommandInvoke(params),
++            PendingEndpointKind::PopupCommand,
++            outcome,
++        ) {
++            self.popup_pending = false;
++            return false;
++        }
++        true
++    }
++
+     pub(super) fn push_endpoint_method_with_kind(
+         &mut self,
+         method: crate::api::schema::Method,
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -291,6 +291,10 @@
+ # Ask for a workspace name before interactive creation.
+ # prompt_new_workspace_name = false
+ 
++# Optional shell command that replaces interactive workspace creation.
++# It runs in a popup for keyboard, sidebar, and mobile New Workspace actions.
++# new_workspace_command = ""
++
+ # Draw borders around split panes.
+ # "auto" draws them only for split panes, "always" also frames a lone pane
+ # (only while pane_outer_borders is enabled), "off" disables them.
