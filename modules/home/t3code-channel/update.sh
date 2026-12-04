@@ -241,6 +241,44 @@ restore_integration_base() {
   git -C "$source_repo" reset --hard "$integration_base_sha" >/dev/null 2>&1 || return 1
 }
 
+# Resolves the conflicts an agent would only resolve mechanically, and only
+# when every conflicted file is one of them: pnpm-lock.yaml is regenerated from
+# the merged manifests, and upstream's own files under docs/ take upstream's
+# version, since the fork keeps its documentation identical to upstream.
+# Anything else, or any failure, leaves the merge to an agent.
+resolve_routine_conflicts() {
+  local unresolved="$1" file merge_base package_manager
+  local regenerate_lockfile=0
+  local -a upstream_docs=()
+  merge_base="$(git -C "$source_repo" merge-base HEAD MERGE_HEAD)" || return 1
+  while IFS= read -r file; do
+    [[ -z "$file" ]] && continue
+    if [[ "$file" == "pnpm-lock.yaml" ]]; then
+      regenerate_lockfile=1
+    elif [[ "$file" == docs/*.md ]] && git -C "$source_repo" cat-file -e "$merge_base:$file" 2>/dev/null; then
+      upstream_docs+=("$file")
+    else
+      return 1
+    fi
+  done <<<"$unresolved"
+  if ((${#upstream_docs[@]} > 0)); then
+    git -C "$source_repo" checkout --theirs -- "${upstream_docs[@]}" || return 1
+    git -C "$source_repo" add -- "${upstream_docs[@]}" || return 1
+    log "Took upstream's version of conflicted docs: ${upstream_docs[*]}"
+  fi
+  if [[ "$regenerate_lockfile" == "1" ]]; then
+    package_manager="$(node -p 'require(process.argv[1]).packageManager ?? ""' "$source_repo/package.json")"
+    [[ "$package_manager" == pnpm@* ]] || return 1
+    git -C "$source_repo" checkout --theirs -- pnpm-lock.yaml || return 1
+    (cd "$source_repo" && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack "$package_manager" install --lockfile-only --ignore-scripts) || return 1
+    git -C "$source_repo" add -- pnpm-lock.yaml || return 1
+    log "Regenerated the conflicted pnpm-lock.yaml with ${package_manager}."
+  fi
+  # Regeneration must not touch anything else in the merge.
+  [[ -z "$(git -C "$source_repo" diff --name-only)" ]] \
+    && [[ -z "$(git -C "$source_repo" ls-files --others --exclude-standard)" ]]
+}
+
 current_stage="fetching pull-request overlays"
 overlay_shas_json="[]"
 while IFS=$'\t' read -r overlay_repo overlay_number overlay_label overlay_commit; do
@@ -289,8 +327,11 @@ integration_active=1
 write_health "updating" "" "Checking upstream main and configured pull-request overlays."
 if ! git -C "$source_repo" merge --no-edit "$main_sha"; then
   unresolved_files="$(git -C "$source_repo" diff --name-only --diff-filter=U)"
+  if [[ -n "$unresolved_files" ]] && resolve_routine_conflicts "$unresolved_files"; then
+    unresolved_files=""
+  fi
   if [[ -z "$unresolved_files" ]] && git -C "$source_repo" rev-parse --verify MERGE_HEAD >/dev/null 2>&1; then
-    log "Reusing recorded conflict resolutions for this upstream merge."
+    log "Committing the upstream merge with recorded or routine conflict resolutions."
     git -C "$source_repo" commit --no-edit
   else
     if ! restore_integration_base; then
