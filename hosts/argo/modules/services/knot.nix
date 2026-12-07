@@ -53,6 +53,7 @@ in
           ingress = {
             ${hostname}.service = "http://127.0.0.1:5555";
             "pds.xorwyrm.sh".service = "http://127.0.0.1:${toString config.services.bluesky-pds.settings.PDS_PORT}";
+            "mail.xorwyrm.sh".service = "http://127.0.0.1:3000";
           };
           default = "http_status:404";
         };
