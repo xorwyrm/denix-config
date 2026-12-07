@@ -41,6 +41,7 @@
     "${home}/.t3/runtime"
     "${home}/.t3/caches"
     "${home}/.t3/tools"
+    "${home}/.t3/scratch"
     "${home}/.t3/userdata/*.sqlite*"
     "${home}/.local/state/t3code-channel/source"
     "${home}/.local/state/t3code-channel/releases"
@@ -173,21 +174,31 @@ in
           fi
 
           # T3's databases, copied consistently while it keeps running.
+          # Skip server-owner.sqlite, which is a 0-byte exclusive lock file.
           "$install" -d -m 0700 "$stage/t3"
+          ${pkgs.coreutils}/bin/rm -f "$stage/t3/server-owner.sqlite"
           for db in ${home}/.t3/userdata/*.sqlite; do
             [[ -f "$db" ]] || continue
-            "$sqlite3" "$db" ".backup '$stage/t3/$(basename "$db")'"
+            [[ "$(basename "$db")" == "server-owner.sqlite" ]] && continue
+            "$sqlite3" -cmd '.timeout 30000' "$db" ".backup '$stage/t3/$(basename "$db")'"
           done
 
           # T3's launcher and active runtime (one version each), so T3 starts
           # straight after a restore instead of waiting on its release pipeline.
-          launcher=$(${pkgs.gnugrep}/bin/grep -ohE '/runtime/versions/[^/"]+' ${home}/.config/systemd/user/t3code.service.d/*.conf | ${pkgs.coreutils}/bin/tail -1 | ${pkgs.findutils}/bin/xargs ${pkgs.coreutils}/bin/basename)
-          active=$(${pkgs.gnused}/bin/sed -nE 's/.*"activeVersion": *"([^"]+)".*/\1/p' ${home}/.t3/runtime/service-state.json)
+          launcher=$(${pkgs.gnugrep}/bin/grep -hEo '/runtime/versions/[^/"]+' \
+            ${home}/.config/systemd/user/t3code.service \
+            ${home}/.config/systemd/user/t3code.service.d/*.conf 2>/dev/null \
+            | ${pkgs.coreutils}/bin/tail -1 \
+            | ${pkgs.gnused}/bin/sed 's|.*/||') || true
+          active=$(${pkgs.gnused}/bin/sed -nE 's/.*"activeVersion": *"([^"]+)".*/\1/p' ${home}/.t3/runtime/service-state.json 2>/dev/null) || true
           "$install" -d -m 0700 "$stage/t3-runtime"
           for version in $launcher $active; do
+            [[ -n "$version" ]] || continue
             sync_state "${home}/.t3/runtime/versions/$version" "$stage/t3-runtime/versions/$version"
           done
-          "$install" -m 0600 ${home}/.t3/runtime/service-state.json ${home}/.t3/runtime/service-launcher.mjs "$stage/t3-runtime/"
+          for f in service-state.json service-launcher.mjs; do
+            [[ -f "${home}/.t3/runtime/$f" ]] && "$install" -m 0600 "${home}/.t3/runtime/$f" "$stage/t3-runtime/"
+          done
 
           # T3's relay client, which T3 only installs when a client asks.
           sync_state ${home}/.t3/tools/cloudflared "$stage/t3-tools/cloudflared"
@@ -205,7 +216,7 @@ in
             (cd /var/lib/pds && ${pkgs.findutils}/bin/find . -name '*.sqlite' -print0) |
               while IFS= read -r -d "" db; do
                 "$install" -d -m 0700 "$stage/pds/$(${pkgs.coreutils}/bin/dirname "$db")"
-                "$sqlite3" "/var/lib/pds/$db" ".backup '$stage/pds/$db'"
+                "$sqlite3" -cmd '.timeout 30000' "/var/lib/pds/$db" ".backup '$stage/pds/$db'"
               done
           fi
 
@@ -252,9 +263,11 @@ in
           set -euo pipefail
           umask 0077
           ${pkgs.coreutils}/bin/install -d -m 0700 ${homeStage}/t3
+          ${pkgs.coreutils}/bin/rm -f ${homeStage}/t3/server-owner.sqlite
           for db in ${home}/.t3/userdata/*.sqlite; do
             [[ -f "$db" ]] || continue
-            ${pkgs.sqlite}/bin/sqlite3 "$db" ".backup '${homeStage}/t3/$(${pkgs.coreutils}/bin/basename "$db")'"
+            [[ "$(${pkgs.coreutils}/bin/basename "$db")" == "server-owner.sqlite" ]] && continue
+            ${pkgs.sqlite}/bin/sqlite3 -cmd '.timeout 30000' "$db" ".backup '${homeStage}/t3/$(${pkgs.coreutils}/bin/basename "$db")'"
           done
         '';
       };

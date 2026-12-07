@@ -76,6 +76,11 @@ in
           # Rebuildable downloads and package-manager caches. Persistent
           # application settings and container volumes remain included.
           "/home/marshall/polaris-migration.iso"
+          "/home/marshall/.t3/caches"
+          "/home/marshall/.t3/runtime"
+          "/home/marshall/.t3/scratch"
+          "/home/marshall/.t3/tools"
+          "/home/marshall/.t3/userdata/server-owner.sqlite*"
           "**/.cargo/git/**"
           "**/.cargo/registry/**"
           "**/.gradle/caches/**"
