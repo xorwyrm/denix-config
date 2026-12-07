@@ -21,7 +21,7 @@ in
     nixos.ifEnabled = {
       services.postgresql = {
         enable = true;
-        package = pkgs.postgresql_17;
+        package = pkgs.postgresql_18;
         settings = {
           inherit port;
           # Hyperdrive insists on TLS, even through the tunnel; it does not
@@ -29,6 +29,8 @@ in
           ssl = true;
           ssl_cert_file = "${tlsDir}/server.crt";
           ssl_key_file = "${tlsDir}/server.key";
+          ssl_min_protocol_version = "TLSv1.3";
+          ssl_groups = "X25519MLKEM768:X25519";
         };
         ensureDatabases = ["t3relay"];
         ensureUsers = [

@@ -96,7 +96,6 @@ delib.module {
       desktopManager.plasma6.enable = true;
       displayManager.sddm.enable = true;
 
-      eternal-terminal.enable = true;
       protonmail-bridge.enable = true;
     };
 
@@ -119,11 +118,6 @@ delib.module {
         dockerCompat = true;
         defaultNetwork.settings.dns_enabled = true;
       };
-    };
-
-    programs.mosh = {
-      enable = true;
-      openFirewall = false;
     };
 
     security = {

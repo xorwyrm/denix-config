@@ -2,6 +2,7 @@
   config,
   delib,
   lib,
+  pkgs,
   ...
 }:
 delib.module {
@@ -9,10 +10,22 @@ delib.module {
 
   nixos.ifEnabled = {
     boot = {
+      consoleLogLevel = 3;
       kernelParams = [
         "oops=panic"
         "panic=30"
+        "quiet"
+        "rd.systemd.show_status=auto"
+        "rd.udev.log_level=3"
+        "udev.log_priority=3"
+        "vt.global_cursor_default=0"
       ];
+
+      plymouth = {
+        enable = true;
+        theme = "x-plymouth-catppuccin";
+        themePackages = [pkgs.local.x-plymouth-catppuccin];
+      };
 
       initrd = {
         availableKernelModules = [
@@ -21,7 +34,11 @@ delib.module {
           "tpm_crb"
           "xhci_pci"
         ];
-        kernelModules = ["nvidia"];
+        kernelModules = [
+          "nvidia"
+          "nvidia_modeset"
+          "nvidia_drm"
+        ];
 
         luks.devices."enc" = {
           device = "/dev/disk/by-uuid/9952fcd1-46eb-4c9c-ab7d-361d31fdb9a2";

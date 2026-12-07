@@ -44,6 +44,9 @@ url = "github:nix-community/disko"
 [inputs.system.impermanence]
 url = "github:nix-community/impermanence"
 
+[inputs.system.jovian]
+url = "github:Jovian-Experiments/Jovian-NixOS/development"
+
 # Not following our nixpkgs so lzbt-systemd and the UEFI stub hit nix-community.cachix.org.
 [inputs.system.lanzaboote]
 exclude_follow = ["nixpkgs"]

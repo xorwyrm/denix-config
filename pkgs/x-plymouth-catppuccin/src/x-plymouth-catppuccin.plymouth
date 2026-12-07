@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=X-Plymouth Catppuccin
+Description=Catppuccin Mocha NixOS boot splash based on X-Plymouth
+ModuleName=script
+
+[script]
+ImageDir=@THEME_DIR@
+ScriptFile=@THEME_DIR@/x-plymouth-catppuccin.script

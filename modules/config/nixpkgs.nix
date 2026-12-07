@@ -8,7 +8,7 @@
   #
   # Node.js October 21 security release (Brotli decoder RCE, TLS hostname
   # bypasses): 24.22.1 is only in nixpkgs staging.
-  overlay = _: prev: let
+  overlay = final: prev: let
     nodejsPin = node: version: hash:
       node.overrideAttrs (_: {
         inherit version;
@@ -32,6 +32,25 @@
       vendorHash = "sha256-OtxkMh/cpH2wN0+yThIRCVgtTwzK7rCqDl0LDgrVEYg=";
     });
 
+    # KDE Bug 529559: map CSD blur regions (e.g. Ghostty on GTK 4.24) from
+    # surface to frame coordinates. Upstream fix for Plasma 6.8.4.
+    kdePackages = prev.kdePackages.overrideScope (_: kprev: {
+      kwin =
+        if prev.lib.versionOlder kprev.kwin.version "6.8.4"
+        then
+          kprev.kwin.overrideAttrs (old: {
+            patches =
+              (old.patches or [])
+              ++ [
+                (prev.fetchurl {
+                  url = "https://invent.kde.org/plasma/kwin/-/commit/66623b13a41c17e85cfef2246427b9cbb2bce571.patch";
+                  hash = "sha256-tHWYXSWXe8Y2Fys+T3oGyc5ISSmaTwQ9Xs36l3d0fPs=";
+                })
+              ];
+          })
+        else kprev.kwin;
+    });
+
     local = rec {
       nodejs_24 = nodejsPin prev.nodejs_24 "24.22.1" "sha256-T1N5eWKAza6wwvNY/QS2oWzE+336g7WoyRqdljtDUjE=";
 
@@ -45,6 +64,7 @@
       lidarr = prev.callPackage ../../pkgs/lidarr/package.nix {};
       lidarr-gamdl-bridge = prev.callPackage ../../pkgs/lidarr-gamdl-bridge/package.nix {};
       lidarr-plugin-slskd = prev.callPackage ../../pkgs/lidarr-plugin-slskd/package.nix {};
+      mullvad-upgrade-tunnel = prev.callPackage ../../pkgs/mullvad-upgrade-tunnel/package.nix {};
       rip2 = prev.callPackage ../../pkgs/rip2/package.nix {};
       slskd = prev.callPackage ../../pkgs/slskd/package.nix {};
       stalwart = prev.callPackage ../../pkgs/stalwart/package.nix {};
@@ -53,9 +73,12 @@
       xorwyrm-ssh = prev.callPackage ../../pkgs/xorwyrm-ssh/package.nix {};
       openmono-kinky = prev.callPackage ../../pkgs/openmono-kinky/package.nix {};
       trmnl-panels = prev.callPackage ../../pkgs/trmnl-panels/package.nix {};
-      visor-bootmanager = prev.callPackage ../../pkgs/visor-bootmanager/package.nix {inherit openmono-kinky;};
+      x-plymouth-catppuccin = prev.callPackage ../../pkgs/x-plymouth-catppuccin/package.nix {};
       cachyos-eac = prev.callPackage ../../pkgs/cachyos-eac/package.nix {};
-      efi-bootnext = prev.callPackage ../../pkgs/efi-bootnext/package.nix {};
+      ubuntu-signed-grub = prev.callPackage ../../pkgs/ubuntu-signed-grub/package.nix {};
+      anispaper = prev.callPackage ../../pkgs/anispaper/package.nix {};
+      kwin-effects-glass = final.kdePackages.callPackage ../../pkgs/kwin-effects-glass/package.nix {};
+      wavetask = final.kdePackages.callPackage ../../pkgs/wavetask/package.nix {};
       epic-games-launcher = prev.callPackage ../../pkgs/epic-games-launcher/package.nix {};
       # The zen kernel has no legacy iptables backend; Waydroid's network
       # script needs its nftables variant.

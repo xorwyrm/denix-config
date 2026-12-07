@@ -49,7 +49,7 @@ delib.module {
         shell = pkgs.bashInteractive;
         # Remote builds only: these keys can't open a shell.
         openssh.authorizedKeys.keys = map (key: ''restrict,command="${config.nix.package}/bin/nix-daemon --stdio" ${key}'') [
-          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGOjnrn81sbj5Lw2vssH8t2pPNyVWkZFvS+BGFTeNNsw nix-builder@polaris"
+          "ssh-mldsa44-ed25519 AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAAVAre2lXjmXwKisFwytZ/fEVYoLgisBB7vdj462bvSuNIb7tXux+GWmjnj3BrsCOrVLse4UGIe/HEy3tRNk3s+xVw7R1n1uOBEPDrq5E+r8Z5zQunSvMHTQo9sZkRqKcLl7WmJYnGoK+HwQZjWywa0TwXI+wai6AZA0THAA3HA9wI17CqlM8GIIGtYzNT1Fp3oKdRq6tl190W0dTpA3WvSsMRzZA1iDibuSTDIqV4qedfxdH2t8CQWXYnKBXDvR77MQEK2KjJtiV0tQ5NLN8rSrQxL4mTKyyqpi66JE749oeq8JzOPdsGCOBR3KoS3PQmuFA0dwRumU7QNtHXj2PS1Rm0KwuLqtfyWSxuEVeZocI9lVcXZZ2vp2NQs1lIlqgUd8R5END8wxuk1sHzUzeJTgwtt+oUsgCwjtXUkZLSQV9wDfhhxAmIv7NHG5/+23rdjBpw6ZIqkcjyt+dD7aOS2NVsdIIjzOHjLi81Jgka6s9xgipOr2374kzQPtmDjGx3+/M96nEYdsFTx61ZzbY+S51T2exIzY/XGiR2VPxGUV2P0fyDOEkhnWf2SHE9Q1ZrCZxYs0U58EitXCrbzrVvd8L/dG6+Fv7N9+390Blk3j/0Ynh7AULKOURNcb+F0kaSphkJhfeWJPNdjE28ZyhGIDWBx+dWXD3XAEhC9cTnY518OC/wC98wT5WoZO2/xVsT63hATDK/ICHI7umOLZCraaQq80AconBajF0DoBQ4sdcW7Hn8ylOuEIawgkg/n+St2NlcBuwVS0tNVFZxXLSk+0fwsdD0hO3yuFENj6b4f3Ry3o14YIuOK6TU02cOEUdjP+6JZGMbtuXlr28HUwlyG0M+03xdrXvMtLU+JuboCFO+yy0x06j73ECr2yijlNblQrGat5Oys3vSt3LDasJN2EEIO6vXBX/Og+s5gUTecp6zxJDh3RReUTN8JxsB1YLcc7rqqSrLYCImkBj712Rl4CeJAYHvwZLzEDaGJGNC97tDr0xoajI1pTNkryT9avAw6FWK4OR7h42elGNxPr9ViPCvfi8OXmwjqX9BJ3i6f/ZhEWoBTfJv0J3FjhCeA0hcs05sHvSnvP2dOoYmtKVTQpb2Ge3Uschg9FD8LQ/YmaGj0jSrDdqAvj02grCsUHwXb7bp+FouP11LA9kNjO6O7jm50UTxtrKSqIUvLtZkbaxBBm/RMcIZ38MCGT1dkUudKhqCaOBdJICYFXbH6bh6kjU+BmI3M+YB/FfWNzc1DuvmiJsJt2+JCUDQVfTaYAkY9mV1SvWhjaobrJbvRbB50DfEKAGXhMEZnUDfdCQBvPjDH15VMnC8idcZlDz8Hl/4nyg6FxdWkLmb/LCuLo3CmrU+0T0WpzZ2RN5X0ETxcbQgv4IO9fKSCOWr4ybYQrQGpVcF0eOX+0wNdT001JkrcSbz0LpVfJ5Qe0EGUuB2tKCFIL+WlhekHHYXtemjZcJ0l5+hpsq5yqU+nzzV6++oKk8TsS8UkYw5SLfgG8UIUS2q04XMLfSfK3A8iDVhkzVpu3nTOjZpjNe0s7gibtdy+4z/6sVdsUeM064PqAUgTxbeHcreR2YmrfB29cRyqPYdpVNiakg6GSYkkrLkuysgV4ChZsd60Ar1uHu4SQaezc+bkZHixVL5vG3sDBiIvYLITvg09XQb9y/GH7SWnP5qmKv9TdieZ9hCWvjE7Wre2ofR6OxcBfSaveqlIF57B5ZxpTWcPSCvSb0W/G16H8SiJvcmGoTaCitAOVxra98vOCH4kt/RjrePMvwl5ezedWB8r3 nix-builder@polaris-pq"
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJe8dn/plNp53zGSzHTZjjrQbo94WWMZf7508agyIwQQ agenix"
         ];
       };
@@ -69,7 +69,6 @@ delib.module {
         jq
         lldb
         local.stalwart-cli
-        mosh
         local.nodejs_24
         p7zip
         python3
@@ -111,10 +110,5 @@ delib.module {
     };
 
     services.tailscale.enable = true;
-
-    programs.mosh = {
-      enable = true;
-      openFirewall = false;
-    };
   };
 }

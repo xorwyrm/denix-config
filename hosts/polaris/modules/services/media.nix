@@ -1078,6 +1078,12 @@ in
           nmbd.enable = false;
 
           settings = {
+            global = {
+              "server min protocol" = "SMB3_11";
+              "server smb encrypt" = "required";
+              "server smb3 encryption algorithms" = "AES-256-GCM";
+            };
+
             music = {
               path = "/mnt/music";
               browseable = "yes";

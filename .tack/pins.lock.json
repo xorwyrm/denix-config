@@ -17,6 +17,7 @@
     "impermanence": "github:nix-community/impermanence",
     "jellyfin-src": "github:xorwyrm/jellyfin",
     "jellyfin-web-src": "github:jellyfin/jellyfin-web",
+    "jovian": "github:Jovian-Experiments/Jovian-NixOS/development",
     "lanzaboote": "github:nix-community/lanzaboote",
     "license": "github:oh-my-fish/plugin-license",
     "nautilus-my-computer": "github:yannmasoch/nautilus-my-computer",
@@ -157,9 +158,9 @@
     "type": "github",
     "owner": "nix-community",
     "repo": "home-manager",
-    "rev": "2804134ce5809d705ea299e4f98ad4552b065788",
-    "narHash": "sha256-6Z1TGu7XPMSZEXnRZM9VyoWw6y3qiJp6RNUXbZVXj48=",
-    "lastModified": 1796271879,
+    "rev": "782454e2b534532bf0dfbd23227cd9c98a7a7f28",
+    "narHash": "sha256-iWVYnOfaPAyAwOsmObU2mZxdvAm70yruQ+hnThl5syw=",
+    "lastModified": 1796309565,
     "public": true
   },
   "hyprglass": {
@@ -179,9 +180,9 @@
     "type": "github",
     "owner": "hyprwm",
     "repo": "Hyprland",
-    "rev": "305c646f729e626b5ba77157576e5601df0bf585",
-    "narHash": "sha256-MAnr5LDl5xj6PndhwZOGhDXjV1OM5qw8FyICAKmX2YE=",
-    "lastModified": 1796298006,
+    "rev": "89f484fc1bc57769316b55793d7c8cbbe305b26c",
+    "narHash": "sha256-V5t+sPD4iEpDAST/3egOTB4gp9pM35Ua38z056Zx9BI=",
+    "lastModified": 1796334341,
     "public": true
   },
   "impermanence": {
@@ -210,13 +211,22 @@
     "type": "github",
     "owner": "jellyfin",
     "repo": "jellyfin-web",
-    "rev": "b66503f5ff8d3816fd250dc4749f031d1f04e0c8",
-    "narHash": "sha256-cS5I4TDefVZ9Nx27dZfNYfcWopqMColUMgWp4YUGeo4=",
-    "lastModified": 1796249638,
+    "rev": "7a551eb9e6f9844d01cea692b1eafdcc56cca705",
+    "narHash": "sha256-M5bKZ2ojWE3JNCqY6+To3bX9QTW3M2oEE2Yr1ctKmJA=",
+    "lastModified": 1796340094,
     "archive": {
-      "hash": "sha256-iX8V6vaolpG1fdEejskfmzQAxStpz/28BPgaY8600Y4=",
-      "outHash": "sha256-s9X8oxYc1f4GHlkMe9jWMexQ01dRWCiqnt+siMNSXOU="
+      "hash": "sha256-I251GdsZpsyCEOc6nXeyEDTIPl+JXBYTCevbVNCd+og=",
+      "outHash": "sha256-OSf6mt/NdAQ7KGTv5Taj6L+O7JDBdbPm2lPtyimihco="
     },
+    "public": true
+  },
+  "jovian": {
+    "type": "github",
+    "owner": "Jovian-Experiments",
+    "repo": "Jovian-NixOS",
+    "rev": "1b668dd737b867260bd74c8059e18675502231c9",
+    "narHash": "sha256-PwGDOfZ6dsx2fA8iu/ZGabxt3SV0Nt5FP4RnHfeiVAw=",
+    "lastModified": 1796276875,
     "public": true
   },
   "lanzaboote": {
@@ -263,9 +273,9 @@
     "type": "github",
     "owner": "nix-darwin",
     "repo": "nix-darwin",
-    "rev": "1722c669c27ac41528d73e4933f4bbede026f34b",
-    "narHash": "sha256-ODt8fCTzG7Ijfja5S9j9Ea9Gle0XJrbeVRwuCG58ut8=",
-    "lastModified": 1796097184,
+    "rev": "3e707d0134fda13204074c6b7a2079c621d3c71a",
+    "narHash": "sha256-MXWw3JZVsum3c7Rc0t8hLNSJAYc/suKq4xQ64QclpfU=",
+    "lastModified": 1796344176,
     "public": true
   },
   "nix-index-database": {
@@ -355,9 +365,9 @@
     "type": "git",
     "url": "https://tangled.org/did:plc:j5hmlfdrwkvtxm7cjmu7j2is",
     "ref": "HEAD",
-    "rev": "72c6f173ae28f129d8754de50a203282bca06dad",
-    "narHash": "sha256-I2O/9WJKRyZAKnr3yZb2VB76YPSgT3qMUFsrxbN1HMk=",
-    "lastModified": 1796306530
+    "rev": "7ac85a94e8cbb32d80473714176971e1a8fc00c1",
+    "narHash": "sha256-TujkByo5MdXdPtrDqBKNTeeqpsfamMij+fPY3lq4Pfk=",
+    "lastModified": 1796336214
   },
   "treefmt-nix": {
     "type": "github",

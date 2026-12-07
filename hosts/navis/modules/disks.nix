@@ -122,7 +122,7 @@ delib.module {
         device = "//192.168.1.82/music";
         fsType = "cifs";
         options = [
-          "noauto,x-systemd.automount,x-systemd.idle-timeout=5m,x-systemd.device-timeout=5s,x-systemd.mount-timeout=5s,uid=1000,gid=100,credentials=${config.sops.secrets.cifs.path}"
+          "noauto,x-systemd.automount,x-systemd.idle-timeout=5m,x-systemd.device-timeout=5s,x-systemd.mount-timeout=5s,vers=3.1.1,seal,uid=1000,gid=100,credentials=${config.sops.secrets.cifs.path}"
         ];
       };
     };

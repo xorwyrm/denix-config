@@ -22,6 +22,7 @@ delib.host {
       t3ConnectFleetKey.enable = true;
       hardware.enable = true;
       i18n.enable = true;
+      jovian.enable = true;
       networking.enable = true;
       networking.hostName = "navis";
       nix.enable = true;

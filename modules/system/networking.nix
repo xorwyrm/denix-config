@@ -1,8 +1,4 @@
-{
-  delib,
-  lib,
-  ...
-}:
+{delib, ...}:
 delib.module {
   name = "system.networking";
 
@@ -15,15 +11,16 @@ delib.module {
     networking = {
       firewall.enable = true;
       hostName = myconfig.system.networking.hostName;
-      useDHCP = lib.mkForce true;
+      # NetworkManager handles DHCP; running dhcpcd alongside it causes
+      # duplicate IPs, competing default routes, and periodic route drops.
+      useDHCP = false;
+      dhcpcd.enable = false;
 
-      networkmanager = {
-        enable = true;
-        insertNameservers = [
-          "1.1.1.1"
-          "1.0.0.1"
-        ];
-      };
+      networkmanager.enable = true;
     };
+
+    # Use systemd-resolved so NetworkManager and Tailscale MagicDNS share
+    # split DNS cleanly instead of fighting over /etc/resolv.conf.
+    services.resolved.enable = true;
   };
 }

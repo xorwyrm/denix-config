@@ -117,6 +117,7 @@ in
         cache.enable = true;
         flavor = "mocha";
         accent = "green";
+        plymouth.enable = false;
       };
     };
 

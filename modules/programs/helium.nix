@@ -11,7 +11,7 @@ delib.module {
   };
 
   home.ifEnabled = let
-    helium = pkgs.appimageTools.wrapType2 rec {
+    heliumUnwrapped = pkgs.appimageTools.wrapType2 rec {
       pname = "helium";
       version = "0.12.1.1";
 
@@ -27,6 +27,19 @@ delib.module {
         substituteInPlace $out/share/applications/${pname}.desktop \
           --replace 'Exec=AppRun' 'Exec=${pname}'
         cp -r ${contents}/usr/share/icons $out/share
+      '';
+    };
+
+    # Pin Helium to KWallet6 so launching outside Plasma (e.g. from Gamescope
+    # Gaming Mode) never falls back to Chromium's unencrypted basic (v10) store
+    # and wipes existing v11 cookies.
+    helium = pkgs.symlinkJoin {
+      name = "helium-${heliumUnwrapped.version}";
+      paths = [heliumUnwrapped];
+      nativeBuildInputs = [pkgs.makeWrapper];
+      postBuild = ''
+        wrapProgram "$out/bin/helium" \
+          --add-flags "--password-store=kwallet6"
       '';
     };
   in {

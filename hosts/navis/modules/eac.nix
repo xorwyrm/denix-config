@@ -7,7 +7,6 @@
 }: let
   cachyosEac = pkgs.local.cachyos-eac;
   espMountPoint = config.boot.loader.efi.efiSysMountPoint;
-  sbctlDbCert = "/var/lib/sbctl/keys/db/db.pem";
 
   # Reuse nixpkgs' NVIDIA userspace (matching linux-cachyos-eac-nvidia-open's
   # driver version) while swapping only the kernel module output for CachyOS's
@@ -130,7 +129,6 @@
       esp=${lib.escapeShellArg espMountPoint}
       eac_ca=${lib.escapeShellArg (toString cachyosEac.caCert)}
       eac_ca_der=${lib.escapeShellArg (toString cachyosEac.caDer)}
-      db_cert=${lib.escapeShellArg sbctlDbCert}
       eac_ca_name="CachyOS EAC CA"
 
       if [[ "$(id -u)" -ne 0 ]]; then
@@ -213,11 +211,24 @@
         fi
       }
 
-      check_cachyos_sig "$esp/EFI/systemd/systemd-bootx64.efi"
+      if [[ -f "$esp/EFI/ubuntu/shimx64.efi" ]] \
+        && sbverify --list "$esp/EFI/ubuntu/shimx64.efi" 2>/dev/null | grep -q 'Microsoft Corporation UEFI CA 2011'; then
+        ok "$esp/EFI/ubuntu/shimx64.efi is signed by Microsoft Corporation UEFI CA 2011"
+      else
+        fail "$esp/EFI/ubuntu/shimx64.efi is missing or not signed by Microsoft Corporation UEFI CA 2011"
+      fi
+
+      if [[ -f "$esp/EFI/ubuntu/grubx64.efi" ]] \
+        && sbverify --list "$esp/EFI/ubuntu/grubx64.efi" 2>/dev/null | grep -q 'Canonical Ltd\. Secure Boot Signing'; then
+        ok "$esp/EFI/ubuntu/grubx64.efi is signed by Canonical Ltd. Secure Boot Signing"
+      else
+        fail "$esp/EFI/ubuntu/grubx64.efi is missing or not signed by Canonical Ltd. Secure Boot Signing"
+      fi
 
       found_kernels=0
       for kernel in "$esp"/EFI/nixos/*-vmlinuz; do
         [[ -f "$kernel" ]] || continue
+        [[ "$kernel" == *-trike-vmlinuz ]] && continue
         check_cachyos_sig "$kernel"
         found_kernels=1
       done
@@ -225,17 +236,10 @@
         fail "No kernels found under $esp/EFI/nixos/*-vmlinuz"
       fi
 
-      if [[ -f "$esp/EFI/navis/bootnext-nixos.efi" ]] \
-        && sbverify --cert "$db_cert" "$esp/EFI/navis/bootnext-nixos.efi" >/dev/null 2>&1; then
-        ok "$esp/EFI/navis/bootnext-nixos.efi is signed with sbctl db key"
+      if efibootmgr -v | grep -qiF '\efi\ubuntu\shimx64.efi'; then
+        ok "UEFI firmware boot entry for NixOS (signed GRUB via shim) exists"
       else
-        fail "$esp/EFI/navis/bootnext-nixos.efi is missing or not signed with $db_cert"
-      fi
-
-      if efibootmgr -v | grep -qiF '\efi\systemd\systemd-bootx64.efi'; then
-        ok "UEFI firmware boot entry for NixOS (systemd-boot) exists"
-      else
-        fail "UEFI firmware boot entry for NixOS (systemd-boot) is missing"
+        fail "UEFI firmware boot entry for NixOS (signed GRUB via shim) is missing"
       fi
 
       if [[ "$(uname -r)" != *-cachyos-eac ]]; then
@@ -345,19 +349,24 @@
       else
         verified=0
         others=()
-        while read -r data; do
+        while IFS=$'\t' read -r uname data; do
+          [[ "$uname" == "SbatLevel" ]] && continue
           [[ "''${#data}" -gt 32 ]] || continue
           echo "''${data:32}" | tr a-f A-F | basenc --base16 -d >"$tmp/authority.der" 2>/dev/null || continue
           if cmp -s "$tmp/authority.der" "$eac_ca_der"; then
             verified=1
             continue
           fi
-          name="$(cn <"$tmp/authority.der")"
+          name="$(cn <"$tmp/authority.der" || true)"
           [[ -n "$name" ]] || name="unnamed certificate/hash"
           others+=("$name")
         done < <(
-          awk '/EventNum:/ {f=0} /EV_EFI_VARIABLE_AUTHORITY/ {f=1} f && /VariableData:/ {print $2; f=0}' \
-            "$tmp/eventlog" | tr -d '"'
+          awk '
+            /EventNum:/ { f=0; u="" }
+            /EV_EFI_VARIABLE_AUTHORITY/ { f=1 }
+            f && /UnicodeName:/ { u=$2 }
+            f && /VariableData:/ { gsub(/"/, "", $2); print u "\t" $2; f=0 }
+          ' "$tmp/eventlog"
         )
 
         if ((verified)); then
@@ -366,7 +375,11 @@
           fail "PCR 7 boot chain was NOT verified by $eac_ca_name"
         fi
         for name in "''${others[@]}"; do
-          [[ "$name" == Microsoft* ]] || warn "PCR 7 also verified by: $name"
+          if [[ "$name" == Microsoft* || "$name" == "Canonical Ltd. Master Certificate Authority" ]]; then
+            ok "PCR 7 boot chain authority: $name"
+          else
+            warn "PCR 7 also verified by: $name"
+          fi
         done
       fi
 

@@ -11,6 +11,7 @@ delib.module {
     inputs.disko.nixosModules.disko
     inputs.sops-nix.nixosModules.sops
     inputs.impermanence.nixosModules.impermanence
+    inputs.jovian.nixosModules.default
     inputs.lanzaboote.nixosModules.lanzaboote
     inputs.tangled.nixosModules.knot-rs
     (

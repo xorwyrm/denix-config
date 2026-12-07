@@ -183,6 +183,14 @@ in
           "$install" -o root -g root -m 0644 \
             /etc/ssh/ssh_host_ed25519_key.pub \
             "$bootstrap/ssh_host_ed25519_key.pub"
+          if [[ -f /etc/ssh/ssh_host_mldsa44_ed25519_key ]]; then
+            "$install" -o root -g root -m 0600 \
+              /etc/ssh/ssh_host_mldsa44_ed25519_key \
+              "$bootstrap/ssh_host_mldsa44_ed25519_key"
+            "$install" -o root -g root -m 0644 \
+              /etc/ssh/ssh_host_mldsa44_ed25519_key.pub \
+              "$bootstrap/ssh_host_mldsa44_ed25519_key.pub"
+          fi
           if [[ -f /var/lib/sops-nix/key.txt ]]; then
             "$install" -o root -g root -m 0600 \
               /var/lib/sops-nix/key.txt \
