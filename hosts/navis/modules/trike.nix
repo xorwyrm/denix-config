@@ -31,7 +31,7 @@
       "lsm=landlock,yama,bpf"
       "nokaslr"
       "no5lvl"
-      "cma=12G"
+      "cma=1G"
       "nowatchdog"
       "trike.native=1"
     ];
@@ -40,7 +40,9 @@
     name = "trike-native-stop";
     runtimeInputs = [
       pkgs.coreutils
+      pkgs.gnugrep
       pkgs.iproute2
+      pkgs.iptables
       pkgs.kmod
       pkgs.procps
       pkgs.util-linux
@@ -65,11 +67,14 @@
       STATE_DIR="/run/trike-native"
 
       for mod in nt xnu fki; do
-        if lsmod | grep -qw "^$mod"; then
+        if [[ -d "/sys/module/$mod" ]]; then
           echo "[trike-native] Unloading $mod.ko..."
           rmmod "$mod" || echo "[trike-native] warning: rmmod $mod returned $?"
         fi
       done
+
+      iptables -t nat -D PREROUTING -i trike-br0 -d 10.0.2.3 -p udp --dport 53 -j DNAT --to-destination 1.1.1.1:53 2>/dev/null || true
+      iptables -t nat -D PREROUTING -i trike-br0 -d 10.0.2.3 -p tcp --dport 53 -j DNAT --to-destination 1.1.1.1:53 2>/dev/null || true
 
       if ip link show trike-br0 >/dev/null 2>&1; then
         ip link set trike-br0 down || true
@@ -104,6 +109,7 @@
       pkgs.coreutils
       pkgs.gnugrep
       pkgs.iproute2
+      pkgs.iptables
       pkgs.kmod
       pkgs.procps
       pkgs.util-linux
@@ -115,7 +121,7 @@
 
       if ! grep -qw 'trike.native=1' /proc/cmdline; then
         echo "ERROR: Refusing to load Trike kernel modules outside the 'NixOS - Trike' specialisation!" >&2
-        echo "Reboot and choose 'NixOS - Trike' in Visor first." >&2
+        echo "Reboot and choose 'NixOS - Trike' in GRUB first." >&2
         exit 1
       fi
 
@@ -126,8 +132,10 @@
       USE_MACOS=1
       USE_NT=1
       PERSISTENT=0
-      XNU_RAM_MB=4096
-      NT_RAM_MB=4096
+      XNU_INIT_MB=256
+      NT_INIT_MB=128
+      XNU_MAX_MB=0
+      NT_MAX_MB=0
       XNU_CPU=4
       XNU_NCPUS=4
       NT_CPU=8
@@ -141,11 +149,13 @@
           --no-macos) USE_MACOS=0; shift ;;
           --no-nt) USE_NT=0; shift ;;
           --persistent) PERSISTENT=1; shift ;;
-          --xnu-ram) XNU_RAM_MB="$2"; shift 2 ;;
-          --nt-ram) NT_RAM_MB="$2"; shift 2 ;;
+          --xnu-ram) XNU_MAX_MB="$2"; shift 2 ;;
+          --nt-ram) NT_MAX_MB="$2"; shift 2 ;;
+          --xnu-init) XNU_INIT_MB="$2"; shift 2 ;;
+          --nt-init) NT_INIT_MB="$2"; shift 2 ;;
           --fb) FB_W="''${2%x*}"; FB_H="''${2#*x}"; shift 2 ;;
           *)
-            echo "Usage: trike-native-start [--no-macos] [--no-nt] [--persistent] [--xnu-ram MB] [--nt-ram MB] [--fb WxH]" >&2
+            echo "Usage: trike-native-start [--no-macos] [--no-nt] [--persistent] [--xnu-ram MAX_MB] [--nt-ram MAX_MB] [--xnu-init MB] [--nt-init MB] [--fb WxH]" >&2
             exit 2
             ;;
         esac
@@ -162,7 +172,7 @@
       rm -f "$RUN_DIR/trikernel-wl.sock" "$RUN_DIR/trikernel-fsd.sock" "$RUN_DIR/trike-dmabuf.sock"
 
       echo "[trike-native] Bare-metal Trike on $(uname -r) (shared 12-thread CPU | macOS $XNU_NCPUS vCPUs | Windows $NT_NCPUS vCPUs)"
-      echo "[trike-native] RAM: macOS ''${XNU_RAM_MB} MiB + Windows ''${NT_RAM_MB} MiB + 512 MiB zero-copy SHM"
+      echo "[trike-native] RAM: Dynamic Shared Pool (macOS init=''${XNU_INIT_MB} MiB, Windows init=''${NT_INIT_MB} MiB, grows/shrinks on demand with Linux + 512 MiB zero-copy SHM)"
 
       # Detect host theme (dark/light) for theme sync
       INIT_THEME="dark"
@@ -203,9 +213,10 @@
       fi
 
       cleanup() {
+        trap - ERR INT TERM
         trike-native-stop || true
       }
-      trap cleanup INT TERM
+      trap cleanup ERR INT TERM
 
       # 1. Start host shared filesystem daemon
       "$BUNDLE_DIR/guest-bin/trikernel-fsd" "$SHARE_DIR" "$RUN_DIR/trikernel-fsd.sock" >"$RUN_DIR/host-fsd.log" 2>&1 &
@@ -232,14 +243,14 @@
 
       sudo bash -s \
         "$BUNDLE_DIR" "$MOD_DIR" "$RESERVE_MB" \
-        "$USE_MACOS" "$MAC_BACKING" "$MAC_SNAP" "$XNU_RAM_MB" "$XNU_CPU" "$XNU_NCPUS" "$ROOT_UUID" \
-        "$USE_NT" "$NT_BACKING" "$NT_SNAP" "$NT_RAM_MB" "$NT_CPU" "$NT_NCPUS" \
+        "$USE_MACOS" "$MAC_BACKING" "$MAC_SNAP" "$XNU_INIT_MB" "$XNU_MAX_MB" "$XNU_CPU" "$XNU_NCPUS" "$ROOT_UUID" \
+        "$USE_NT" "$NT_BACKING" "$NT_SNAP" "$NT_INIT_MB" "$NT_MAX_MB" "$NT_CPU" "$NT_NCPUS" \
         "$FB_W" "$FB_H" <<'ROOT_EOF'
       set -euo pipefail
       BUNDLE_DIR="$1"; MOD_DIR="$2"; RESERVE_MB="$3"
-      USE_MACOS="$4"; MAC_BACKING="$5"; MAC_SNAP="$6"; XNU_RAM_MB="$7"; XNU_CPU="$8"; XNU_NCPUS="$9"; ROOT_UUID="''${10}"
-      USE_NT="''${11}"; NT_BACKING="''${12}"; NT_SNAP="''${13}"; NT_RAM_MB="''${14}"; NT_CPU="''${15}"; NT_NCPUS="''${16}"
-      FB_W="''${17}"; FB_H="''${18}"
+      USE_MACOS="$4"; MAC_BACKING="$5"; MAC_SNAP="$6"; XNU_INIT_MB="$7"; XNU_MAX_MB="$8"; XNU_CPU="$9"; XNU_NCPUS="''${10}"; ROOT_UUID="''${11}"
+      USE_NT="''${12}"; NT_BACKING="''${13}"; NT_SNAP="''${14}"; NT_INIT_MB="''${15}"; NT_MAX_MB="''${16}"; NT_CPU="''${17}"; NT_NCPUS="''${18}"
+      FB_W="''${19}"; FB_H="''${20}"
 
       STATE_DIR="/run/trike-native"
       mkdir -p "$STATE_DIR" /run/trike-firmware/xnu /run/trike-firmware/nt
@@ -266,25 +277,28 @@
       fi
 
       # Load FKI core with 512 MiB native bare-metal SHM (/dev/fki-ivshmem)
-      if ! lsmod | grep -qw '^fki'; then
+      # Guest DRAM is allocated dynamically from Linux's normal buddy pool (zero CMA).
+      if [[ ! -d /sys/module/fki ]]; then
         insmod "$MOD_DIR/fki.ko" reserve_mb="$RESERVE_MB" native_shm_mb=512
       fi
 
-      # Load macOS Tahoe (XNU)
-      if ((USE_MACOS)) && ! lsmod | grep -qw '^xnu'; then
+      # Load macOS Tahoe (XNU) with dynamic shared RAM
+      if ((USE_MACOS)) && [[ ! -d /sys/module/xnu ]]; then
         BOOTARGS="debug=0x8 serial=3 cpus=$XNU_NCPUS amfi_get_out_of_my_way=1 lp-sip0=0xfff panic_on_crash_disabled=1"
         insmod "$MOD_DIR/xnu.ko" \
-          image=xnu/kc.bin mode=2 ram_mb="$XNU_RAM_MB" disk="$MAC_LOOP" root_uuid="$ROOT_UUID" \
+          image=xnu/kc.bin mode=2 dyn_ram=1 init_mb="$XNU_INIT_MB" max_ram_mb="$XNU_MAX_MB" \
+          disk="$MAC_LOOP" root_uuid="$ROOT_UUID" \
           trustcache=xnu/system.trustcache fb_width="$FB_W" fb_height="$FB_H" \
           bootargs="\"$BOOTARGS\"" async=1 cpu="$XNU_CPU" ncpus="$XNU_NCPUS"
       fi
 
-      # Load Windows NT (LiberNT)
-      if ((USE_NT)) && ! lsmod | grep -qw '^nt'; then
+      # Load Windows NT (LiberNT) with dynamic shared RAM
+      if ((USE_NT)) && [[ ! -d /sys/module/nt ]]; then
         insmod "$MOD_DIR/nt.ko" \
           image=nt/ntoskrnl.exe hal=nt/hal_fki.dll disk_drv=nt/fki_disk.sys fs_drv=nt/fastfat.sys \
           hive=nt/SYSTEM_DESKTOP nls_ansi=nt/c_1252.nls nls_oem=nt/c_437.nls nls_uni=nt/l_intl.nls \
-          disk="$NT_LOOP" ram_mb="$NT_RAM_MB" fb_width="$FB_W" fb_height="$FB_H" \
+          disk="$NT_LOOP" dyn_ram=1 init_mb="$NT_INIT_MB" max_ram_mb="$NT_MAX_MB" \
+          fb_width="$FB_W" fb_height="$FB_H" \
           stop_at_hal_init0=0 stop_at_phase1=0 async=1 cpu="$NT_CPU" ncpus="$NT_NCPUS"
       fi
 
@@ -295,15 +309,21 @@
       done
       chmod 0666 /dev/fki-* /dev/xnu-* 2>/dev/null || true
 
-      # Unified L2 bridge (trike-br0 = 10.0.2.2/24 <- xnu0 + trike-nt0) with NixOS NAT
+      # Unified L2 bridge (trike-br0 = 10.0.2.2/24 + virtual DNS 10.0.2.3/24) with NixOS NAT
       ip link show trike-br0 >/dev/null 2>&1 || ip link add name trike-br0 type bridge
       ip addr replace 10.0.2.2/24 dev trike-br0
+      ip addr replace 10.0.2.3/24 dev trike-br0
       ip link set trike-br0 up
-      for iface in xnu0 trike-nt0; do
+      for iface in xnu0 nt0 trike-nt0; do
         if [[ -d "/sys/class/net/$iface" ]]; then
           ip link set "$iface" master trike-br0 up || true
         fi
       done
+      # Forward QEMU/slirp default guest DNS 10.0.2.3:53 -> 1.1.1.1:53 (after nixos-nat-pre mark)
+      iptables -t nat -C PREROUTING -i trike-br0 -d 10.0.2.3 -p udp --dport 53 -j DNAT --to-destination 1.1.1.1:53 2>/dev/null || \
+        iptables -t nat -A PREROUTING -i trike-br0 -d 10.0.2.3 -p udp --dport 53 -j DNAT --to-destination 1.1.1.1:53
+      iptables -t nat -C PREROUTING -i trike-br0 -d 10.0.2.3 -p tcp --dport 53 -j DNAT --to-destination 1.1.1.1:53 2>/dev/null || \
+        iptables -t nat -A PREROUTING -i trike-br0 -d 10.0.2.3 -p tcp --dport 53 -j DNAT --to-destination 1.1.1.1:53
       ROOT_EOF
 
       # 4. Start Trike-GPU paravirtual Vulkan daemon on native /dev/fki-ivshmem (RTX 5060 zero-copy!)
@@ -451,6 +471,12 @@ in
             internalInterfaces = ["trike-br0"];
           };
           firewall.trustedInterfaces = ["trike-br0"];
+          networkmanager.unmanaged = [
+            "interface-name:xnu0"
+            "interface-name:nt0"
+            "interface-name:trike-nt0"
+            "interface-name:trike-br0"
+          ];
         };
 
         services.udev.extraRules = ''

@@ -22,6 +22,8 @@
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/task_stack.h>
+#include <linux/shrinker.h>
+#include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -266,6 +268,47 @@ static int fki_pf_pre(struct kprobe *p, struct pt_regs *kregs)
 }
 NOKPROBE_SYMBOL(fki_pf_pre);
 
+/*
+ * On bare-metal AMD CPUs (unlike Intel Macs or KVM with ignore_msrs=1),
+ * XNU, closed-source Apple kexts, or NT drivers can execute rdmsr/wrmsr
+ * on Intel-only MSRs (e.g. MSR_IA32_MISC_ENABLE 0x1a0 in XNU
+ * commpage_init_cpu_capabilities), causing a Ring-0 #GP (err == 0).
+ * Emulate faulting rdmsr as 0 and ignore faulting wrmsr, matching KVM's
+ * ignore_msrs=1 semantics.
+ */
+static atomic_t fki_msr_gp_warns = ATOMIC_INIT(0);
+
+static int fki_try_emulate_msr_gp(struct pt_regs *regs, unsigned long err)
+{
+	unsigned long rip = instruction_pointer(regs);
+	u8 insn[2];
+
+	if (err != 0)
+		return 0;
+	if (copy_from_kernel_nofault(insn, (const void *)rip, sizeof(insn)) != 0)
+		return 0;
+	if (insn[0] != 0x0f)
+		return 0;
+	if (insn[1] == 0x32) { /* rdmsr */
+		if (atomic_inc_return(&fki_msr_gp_warns) <= 32)
+			pr_warn("fki: emulated unsupported rdmsr %#x -> 0 at %#lx\n",
+				(u32)regs->cx, rip);
+		regs->ax = 0;
+		regs->dx = 0;
+		instruction_pointer_set(regs, rip + 2);
+		return 1;
+	}
+	if (insn[1] == 0x30) { /* wrmsr */
+		if (atomic_inc_return(&fki_msr_gp_warns) <= 32)
+			pr_warn("fki: ignored unsupported wrmsr %#x = %#lx:%#lx at %#lx\n",
+				(u32)regs->cx, regs->dx, regs->ax, rip);
+		instruction_pointer_set(regs, rip + 2);
+		return 1;
+	}
+	return 0;
+}
+NOKPROBE_SYMBOL(fki_try_emulate_msr_gp);
+
 static int fki_die_pre(struct kprobe *p, struct pt_regs *kregs)
 {
 	const char *str = (const char *)kregs->di;
@@ -287,6 +330,10 @@ static int fki_die_pre(struct kprobe *p, struct pt_regs *kregs)
 		hi = READ_ONCE(fki_fault_slots[i].hi);
 		if (!fki_in_range(rip, lo, hi))
 			continue;
+		if (fki_try_emulate_msr_gp(regs, err)) {
+			instruction_pointer_set(kregs, (unsigned long)fki_early_ret);
+			return 1;
+		}
 		pr_warn("fki: foreign exception: %s err=%#lx rip=%#lx rsp=%#lx cr0=%#lx\n",
 			str ? str : "?", err, rip, regs->sp, read_cr0());
 		if (h(0, err | (1UL << 63), regs) == 0) {
@@ -320,6 +367,10 @@ static int fki_die_addr_pre(struct kprobe *p, struct pt_regs *kregs)
 		hi = READ_ONCE(fki_fault_slots[i].hi);
 		if (!fki_in_range(gp_addr, lo, hi) && !fki_in_range(rip, lo, hi))
 			continue;
+		if (fki_in_range(rip, lo, hi) && fki_try_emulate_msr_gp(regs, err)) {
+			instruction_pointer_set(kregs, (unsigned long)fki_early_ret);
+			return 1;
+		}
 		pr_warn("fki: foreign exception: %s addr=%#lx err=%#lx rip=%#lx rsp=%#lx cr0=%#lx\n",
 			str ? str : "?", gp_addr, err, rip, regs->sp, read_cr0());
 		if (h(gp_addr, err | (1UL << 63), regs) == 0) {
@@ -854,6 +905,213 @@ void fki_contig_free(struct fki_region *r)
 		p_free_contig(page_to_pfn((struct page *)r->handle), r->size >> PAGE_SHIFT);
 }
 EXPORT_SYMBOL(fki_contig_free);
+
+/* ---- Dynamic shared RAM pool (buddy allocator, zero CMA) & Linux shrinker ---- */
+
+static unsigned int host_reserve_mb;
+module_param(host_reserve_mb, uint, 0644);
+MODULE_PARM_DESC(host_reserve_mb, "Host Linux RAM reserve in MiB (0 = auto)");
+
+static atomic64_t fki_dyn_bytes_live = ATOMIC64_INIT(0);
+
+static int fki_dyn_mb_get(char *buf, const struct kernel_param *kp)
+{
+	return sprintf(buf, "%lld\n", atomic64_read(&fki_dyn_bytes_live) >> 20);
+}
+
+static const struct kernel_param_ops fki_dyn_mb_ops = {
+	.get = fki_dyn_mb_get,
+};
+module_param_cb(dyn_mb, &fki_dyn_mb_ops, NULL, 0444);
+MODULE_PARM_DESC(dyn_mb, "Total dynamic shared RAM currently allocated to guest kernels (MiB)");
+
+fki_u64 fki_host_mem_total_bytes(void)
+{
+	return (fki_u64)totalram_pages() << PAGE_SHIFT;
+}
+EXPORT_SYMBOL(fki_host_mem_total_bytes);
+
+fki_u64 fki_host_mem_avail_bytes(void)
+{
+	return (fki_u64)si_mem_available() << PAGE_SHIFT;
+}
+EXPORT_SYMBOL(fki_host_mem_avail_bytes);
+
+fki_u64 fki_dyn_mem_bytes(void)
+{
+	s64 v = atomic64_read(&fki_dyn_bytes_live);
+	return v > 0 ? (fki_u64)v : 0;
+}
+EXPORT_SYMBOL(fki_dyn_mem_bytes);
+
+static u64 fki_host_reserve_bytes(void)
+{
+	u64 total, auto_res;
+
+	if (host_reserve_mb > 0)
+		return (u64)host_reserve_mb << 20;
+	total = fki_host_mem_total_bytes();
+	auto_res = total / 12ULL;
+	if (auto_res < (128ULL << 20))
+		auto_res = 128ULL << 20;
+	if (auto_res > (1024ULL << 20))
+		auto_res = 1024ULL << 20;
+	return auto_res;
+}
+
+static int fki_chunk_alloc_common(unsigned int order, struct fki_region *r, bool is_meta)
+{
+	u64 bytes = (u64)PAGE_SIZE << order;
+	u64 avail = fki_host_mem_avail_bytes();
+	u64 reserve = is_meta ? (32ULL << 20) : fki_host_reserve_bytes();
+	struct page *pg;
+	gfp_t gfp = GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY;
+
+	if (!r || order > 10)
+		return -EINVAL;
+	if (avail < reserve + bytes)
+		return -ENOMEM;
+
+	pg = alloc_pages(gfp, order);
+	if (!pg && order > 0) {
+		/* Allow brief compaction for 2 MiB chunks if host has ample free RAM */
+		if (avail >= reserve + (bytes * 4ULL))
+			pg = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_RETRY_MAYFAIL, order);
+	}
+	if (!pg)
+		return -ENOMEM;
+
+	r->va = page_address(pg);
+	r->pa = page_to_phys(pg);
+	r->size = bytes;
+	r->handle = pg;
+	atomic64_add((s64)bytes, &fki_dyn_bytes_live);
+	return 0;
+}
+
+int fki_chunk_alloc(unsigned int order, struct fki_region *r)
+{
+	return fki_chunk_alloc_common(order, r, false);
+}
+EXPORT_SYMBOL(fki_chunk_alloc);
+
+int fki_chunk_alloc_meta(unsigned int order, struct fki_region *r)
+{
+	return fki_chunk_alloc_common(order, r, true);
+}
+EXPORT_SYMBOL(fki_chunk_alloc_meta);
+
+void fki_chunk_free(struct fki_region *r)
+{
+	unsigned int order;
+
+	if (!r || !r->handle || !r->size)
+		return;
+	order = get_order(r->size);
+	__free_pages((struct page *)r->handle, order);
+	atomic64_sub((s64)r->size, &fki_dyn_bytes_live);
+	r->va = NULL;
+	r->pa = 0;
+	r->size = 0;
+	r->handle = NULL;
+}
+EXPORT_SYMBOL(fki_chunk_free);
+
+struct fki_shrink_wrap {
+	struct shrinker *s;
+	fki_shrink_cb_t cb;
+	void *ctx;
+};
+
+static unsigned long fki_shrink_count(struct shrinker *s, struct shrink_control *sc)
+{
+	struct fki_shrink_wrap *w = s->private_data;
+	return w && w->cb ? w->cb(w->ctx, 0, 0) : 0;
+}
+
+static unsigned long fki_shrink_scan(struct shrinker *s, struct shrink_control *sc)
+{
+	struct fki_shrink_wrap *w = s->private_data;
+	if (!w || !w->cb)
+		return SHRINK_STOP;
+	return w->cb(w->ctx, sc->nr_to_scan, 1);
+}
+
+void *fki_shrinker_add(const char *name, fki_shrink_cb_t cb, void *ctx)
+{
+	struct fki_shrink_wrap *w;
+
+	if (!name || !cb)
+		return NULL;
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return NULL;
+	w->cb = cb;
+	w->ctx = ctx;
+	w->s = shrinker_alloc(0, "fki-%s", name);
+	if (!w->s) {
+		kfree(w);
+		return NULL;
+	}
+	w->s->count_objects = fki_shrink_count;
+	w->s->scan_objects = fki_shrink_scan;
+	w->s->seeks = DEFAULT_SEEKS;
+	w->s->batch = 1;
+	w->s->private_data = w;
+	shrinker_register(w->s);
+	return w;
+}
+EXPORT_SYMBOL(fki_shrinker_add);
+
+void fki_shrinker_del(void *handle)
+{
+	struct fki_shrink_wrap *w = handle;
+
+	if (!w)
+		return;
+	if (w->s)
+		shrinker_free(w->s);
+	kfree(w);
+}
+EXPORT_SYMBOL(fki_shrinker_del);
+
+int fki_chunk_split_alloc(unsigned int order, struct fki_region *r, int is_meta)
+{
+	int err = fki_chunk_alloc_common(order, r, is_meta != 0);
+	if (err)
+		return err;
+	if (order > 0)
+		split_page((struct page *)r->handle, order);
+	return 0;
+}
+EXPORT_SYMBOL(fki_chunk_split_alloc);
+
+void fki_split_page_free(fki_u64 pa)
+{
+	if (!pa)
+		return;
+	__free_page(pfn_to_page(pa >> PAGE_SHIFT));
+	atomic64_sub((s64)PAGE_SIZE, &fki_dyn_bytes_live);
+}
+EXPORT_SYMBOL(fki_split_page_free);
+
+void *fki_phys_to_virt(fki_u64 pa)
+{
+	return phys_to_virt(pa);
+}
+EXPORT_SYMBOL(fki_phys_to_virt);
+
+void *fki_kvzalloc(unsigned long size)
+{
+	return kvzalloc(size, GFP_KERNEL);
+}
+EXPORT_SYMBOL(fki_kvzalloc);
+
+void fki_kvfree(void *ptr)
+{
+	kvfree(ptr);
+}
+EXPORT_SYMBOL(fki_kvfree);
 
 /* ---- multi-domain top foreign windows (PML4 -> PDPT) ---- */
 

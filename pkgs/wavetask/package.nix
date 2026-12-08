@@ -77,148 +77,198 @@ stdenv.mkDerivation {
   #    float gaps, vertically centered icons with round macOS dots, and no
   #    redundant startup spinner.
   postPatch = ''
-        substituteInPlace plugin/CMakeLists.txt \
-          --replace-fail 'find_package(KSysGuard REQUIRED)' 'find_package(KSysGuard REQUIRED)
-    find_package(LayerShellQt REQUIRED)' \
-          --replace-fail 'KSysGuard::ProcessCore' 'KSysGuard::ProcessCore
-            LayerShellQt::Interface'
+            substituteInPlace plugin/CMakeLists.txt \
+              --replace-fail 'find_package(KSysGuard REQUIRED)' 'find_package(KSysGuard REQUIRED)
+        find_package(LayerShellQt REQUIRED)' \
+              --replace-fail 'KSysGuard::ProcessCore' 'KSysGuard::ProcessCore
+                LayerShellQt::Interface'
 
-        substituteInPlace plugin/backend.cpp \
-          --replace-fail '#include <KWindowEffects>' '#include <KWindowEffects>
-    #include <LayerShellQt/Window>
-    #include <QPointer>' \
-          --replace-fail 'region = rect;' 'region = QRegion(x, y, w, h);' \
-          --replace-fail 'KWindowEffects::enableBlurBehind(window, enable, region);' 'if (enable && (w <= 0 || h <= 0 || h >= window->height())) {
-            return;
-        }
-        KWindowEffects::enableBlurBehind(window, enable, region);
-        if (enable && w > 0 && h > 0) {
-            if (auto *layerWin = LayerShellQt::Window::get(window)) {
-                layerWin->setLayer(LayerShellQt::Window::LayerTop);
-                const int bottomGap = window->height() - (y + h);
-                const int strut = h + bottomGap * 2;
-                if (bottomGap >= 0 && strut > 0 && strut < window->height()) {
-                    layerWin->setProperty("wavetaskStrut", strut);
-                    if (!layerWin->property("wavetaskHooked").toBool()) {
-                        layerWin->setProperty("wavetaskHooked", true);
-                        QPointer<QWindow> safeWin(window);
-                        QObject::connect(layerWin, &LayerShellQt::Window::exclusionZoneChanged, layerWin, [layerWin, safeWin]() {
-                            const int target = layerWin->property("wavetaskStrut").toInt();
-                            if (target > 0 && layerWin->exclusionZone() != target) {
-                                layerWin->setExclusiveZone(target);
-                                if (safeWin) safeWin->requestUpdate();
-                            }
-                        });
-                        QObject::connect(layerWin, &LayerShellQt::Window::layerChanged, layerWin, [layerWin, safeWin]() {
-                            if (layerWin->layer() != LayerShellQt::Window::LayerTop) {
-                                layerWin->setLayer(LayerShellQt::Window::LayerTop);
-                                if (safeWin) safeWin->requestUpdate();
-                            }
-                        });
+            substituteInPlace plugin/backend.cpp \
+              --replace-fail '#include <KWindowEffects>' '#include <KWindowEffects>
+        #include <LayerShellQt/Window>
+        #include <QPointer>' \
+              --replace-fail 'region = rect;' 'region = QRegion(x, y, w, h);' \
+              --replace-fail 'KWindowEffects::enableBlurBehind(window, enable, region);' 'if (enable && (w <= 0 || h <= 0 || h >= window->height())) {
+                return;
+            }
+            KWindowEffects::enableBlurBehind(window, enable, region);
+            if (enable && w > 0 && h > 0) {
+                if (auto *layerWin = LayerShellQt::Window::get(window)) {
+                    layerWin->setLayer(LayerShellQt::Window::LayerTop);
+                    const int bottomGap = window->height() - (y + h);
+                    const int strut = h + bottomGap * 2;
+                    if (bottomGap >= 0 && strut > 0 && strut < window->height()) {
+                        layerWin->setProperty("wavetaskStrut", strut);
+                        if (!layerWin->property("wavetaskHooked").toBool()) {
+                            layerWin->setProperty("wavetaskHooked", true);
+                            QPointer<QWindow> safeWin(window);
+                            QObject::connect(layerWin, &LayerShellQt::Window::exclusionZoneChanged, layerWin, [layerWin, safeWin]() {
+                                const int target = layerWin->property("wavetaskStrut").toInt();
+                                if (target > 0 && layerWin->exclusionZone() != target) {
+                                    layerWin->setExclusiveZone(target);
+                                    if (safeWin) safeWin->requestUpdate();
+                                }
+                            });
+                            QObject::connect(layerWin, &LayerShellQt::Window::layerChanged, layerWin, [layerWin, safeWin]() {
+                                if (layerWin->layer() != LayerShellQt::Window::LayerTop) {
+                                    layerWin->setLayer(LayerShellQt::Window::LayerTop);
+                                    if (safeWin) safeWin->requestUpdate();
+                                }
+                            });
+                        }
+                        if (layerWin->exclusionZone() != strut) {
+                            layerWin->setExclusiveZone(strut);
+                        }
+                        const int maskTop = std::max(0, y - 6);
+                        window->setMask(QRegion(0, maskTop, window->width(), window->height() - maskTop));
+                        window->requestUpdate();
                     }
-                    if (layerWin->exclusionZone() != strut) {
-                        layerWin->setExclusiveZone(strut);
+                }
+            }'
+
+            substituteInPlace "package/contents/skins/No background/Config.qml" \
+              --replace-fail 'property string image: "bg.png"' 'property string imageTop: ""
+            property string imageBottom: ""
+            property string imageLeft: ""
+            property string imageRight: ""
+            property string image: ""' \
+              --replace-fail 'property bool blur: false' 'property bool blur: true' \
+              --replace-fail 'property int blurRadius: 28' 'property int blurRadius: 28' \
+              --replace-fail 'property int outsideLeftMargin: 10' 'property int outsideLeftMargin: 25' \
+              --replace-fail 'property int outsideTopMargin: 16' 'property int outsideTopMargin: 4' \
+              --replace-fail 'property int outsideRightMargin: 10' 'property int outsideRightMargin: 25' \
+              --replace-fail 'property int outsideBottomMargin: -4' 'property int outsideBottomMargin: 5'
+
+            substituteInPlace package/contents/ui/main.qml \
+              --replace-fail \
+                'property bool isBackgroundDisabled: true' \
+                'property bool isBackgroundDisabled: true
+        Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground
+        onParentChanged: applyBackgroundHint()' \
+              --replace-fail \
+                'visible: source.toString() !== ""' \
+                'visible: (Plasmoid.configuration.skinName === "No background") || source.toString() !== ""' \
+              --replace-fail \
+                'opacity: 1.0' \
+                'opacity: (Plasmoid.configuration.skinName === "No background") ? 0.0 : 1.0' \
+              --replace-fail \
+                'readonly property real topMarginSkin: tasks.containmentItem.height - 76' \
+                'readonly property real topMarginSkin: (tasks.containmentItem ? tasks.containmentItem.height : tasks.height) - 76' \
+              --replace-fail \
+                'readonly property real leftMarginSkin: tasks.containmentItem.width - 76' \
+                'readonly property real leftMarginSkin: (tasks.containmentItem ? tasks.containmentItem.width : tasks.width) - 76' \
+              --replace-fail \
+                'onWindowChanged: scheduleBlurUpdate()' \
+                'onWindowChanged: { blurSettleTimer.ticks = 0; scheduleBlurUpdate(); blurSettleTimer.restart(); }
+                    Component.onCompleted: { blurSettleTimer.ticks = 0; scheduleBlurUpdate(); blurSettleTimer.restart(); }
+                    Timer {
+                        id: blurSettleTimer
+                        interval: 150
+                        repeat: true
+                        property int ticks: 0
+                        onTriggered: {
+                            updateBlur();
+                            ticks += 1;
+                            if (ticks >= 10) {
+                                ticks = 0;
+                                stop();
+                            }
+                        }
+                    }' \
+              --replace-fail \
+                'interval: 1200' \
+                'interval: 16' \
+              --replace-fail \
+                'repeat: false // Lo hacemos repetir hasta que encuentre el contenedor' \
+                'repeat: true // Retry quickly until containmentItem is attached' \
+              --replace-fail \
+                'readonly property int maxStep: 5' \
+                'readonly property int maxStep: 60' \
+              --replace-fail \
+                'top: parent.top' \
+                'top: parent.top; topMargin: (!tasks.vertical && Plasmoid.location === PlasmaCore.Types.BottomEdge && Plasmoid.configuration.skinName === "No background") ? -11 : 0'
+
+            # Replace stretched SVG dash indicator with a crisp round macOS dot on "No background" skin
+            # and disable the redundant startup loading spinner (since the icon already bounces).
+            substituteInPlace package/contents/ui/Task.qml \
+              --replace-fail \
+                'imagePath: (Plasmoid.configuration.skinName === "Default Plasma") ? "widgets/tasks" : tasks.skinParams.imagetask' \
+                'opacity: (Plasmoid.configuration.skinName === "No background") ? 0.0 : 1.0; imagePath: (Plasmoid.configuration.skinName === "Default Plasma") ? "widgets/tasks" : tasks.skinParams.imagetask' \
+              --replace-fail \
+                'active: model.IsStartup' \
+                'active: false'
+            awk '
+              /source: "TaskProgressOverlay.qml"/ {
+                print
+                getline
+                print
+                print "    Rectangle {"
+                print "        visible: !inPopup && !task.model.IsLauncher && Plasmoid.configuration.skinName === \"No background\" && !tasksRoot.vertical"
+                print "        width: 4.5"
+                print "        height: 4.5"
+                print "        radius: 2.25"
+                print "        antialiasing: true"
+                print "        anchors.horizontalCenter: iconBox.horizontalCenter"
+                print "        anchors.top: iconBox.bottom"
+                print "        anchors.topMargin: -2"
+                print "        color: \"#f4f6f9\""
+                print "        opacity: task.model.IsActive ? 0.96 : (task.model.IsMinimized ? 0.48 : 0.80)"
+                print "    }"
+                next
+              }
+              { print }
+            ' package/contents/ui/Task.qml > package/contents/ui/Task.qml.new
+            mv package/contents/ui/Task.qml.new package/contents/ui/Task.qml
+
+            # Replace Plasma Kirigami.Badge + BadgeEffect cutout with a compact macOS Tahoe red notification pill.
+            cat > package/contents/ui/TaskBadgeOverlay.qml <<'BADGE_EOF'
+    import QtQuick
+
+    Item {
+        id: root
+        z: 10
+
+        readonly property int badgeHeight: Math.max(15, Math.round(Math.min(root.width, root.height) * 0.36))
+
+        Rectangle {
+            id: badgeRect
+            visible: task.smartLauncherItem && task.smartLauncherItem.countVisible
+            height: root.badgeHeight
+            width: Math.max(height, Math.ceil(badgeText.implicitWidth) + Math.round(height * 0.56))
+            radius: height / 2
+            antialiasing: true
+
+            anchors.right: parent.right
+            anchors.rightMargin: -Math.round(height * 0.08)
+            anchors.top: parent.top
+            anchors.topMargin: -Math.round(height * 0.14)
+
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#ff453a" }
+                GradientStop { position: 1.0; color: "#eb342a" }
+            }
+
+            Text {
+                id: badgeText
+                anchors.centerIn: parent
+                color: "#ffffff"
+                font.pixelSize: Math.max(9, Math.round(badgeRect.height * 0.58))
+                font.weight: Font.Medium
+                renderType: Text.NativeRendering
+                text: {
+                    let unreadCount = task.smartLauncherItem ? task.smartLauncherItem.count : 0;
+                    if (unreadCount > 9999) {
+                        return "9k+";
+                    } else if (unreadCount > 999) {
+                        return Math.floor(unreadCount / 1000) + "k";
+                    } else {
+                        return unreadCount.toLocaleString(Qt.locale(), 'f', 0);
                     }
-                    const int maskTop = std::max(0, y - 6);
-                    window->setMask(QRegion(0, maskTop, window->width(), window->height() - maskTop));
-                    window->requestUpdate();
                 }
             }
-        }'
-
-        substituteInPlace "package/contents/skins/No background/Config.qml" \
-          --replace-fail 'property string image: "bg.png"' 'property string imageTop: ""
-        property string imageBottom: ""
-        property string imageLeft: ""
-        property string imageRight: ""
-        property string image: ""' \
-          --replace-fail 'property bool blur: false' 'property bool blur: true' \
-          --replace-fail 'property int blurRadius: 28' 'property int blurRadius: 28' \
-          --replace-fail 'property int outsideLeftMargin: 10' 'property int outsideLeftMargin: 25' \
-          --replace-fail 'property int outsideTopMargin: 16' 'property int outsideTopMargin: 4' \
-          --replace-fail 'property int outsideRightMargin: 10' 'property int outsideRightMargin: 25' \
-          --replace-fail 'property int outsideBottomMargin: -4' 'property int outsideBottomMargin: 5'
-
-        substituteInPlace package/contents/ui/main.qml \
-          --replace-fail \
-            'property bool isBackgroundDisabled: true' \
-            'property bool isBackgroundDisabled: true
-    Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground
-    onParentChanged: applyBackgroundHint()' \
-          --replace-fail \
-            'visible: source.toString() !== ""' \
-            'visible: (Plasmoid.configuration.skinName === "No background") || source.toString() !== ""' \
-          --replace-fail \
-            'opacity: 1.0' \
-            'opacity: (Plasmoid.configuration.skinName === "No background") ? 0.0 : 1.0' \
-          --replace-fail \
-            'readonly property real topMarginSkin: tasks.containmentItem.height - 76' \
-            'readonly property real topMarginSkin: (tasks.containmentItem ? tasks.containmentItem.height : tasks.height) - 76' \
-          --replace-fail \
-            'readonly property real leftMarginSkin: tasks.containmentItem.width - 76' \
-            'readonly property real leftMarginSkin: (tasks.containmentItem ? tasks.containmentItem.width : tasks.width) - 76' \
-          --replace-fail \
-            'onWindowChanged: scheduleBlurUpdate()' \
-            'onWindowChanged: { blurSettleTimer.ticks = 0; scheduleBlurUpdate(); blurSettleTimer.restart(); }
-                Component.onCompleted: { blurSettleTimer.ticks = 0; scheduleBlurUpdate(); blurSettleTimer.restart(); }
-                Timer {
-                    id: blurSettleTimer
-                    interval: 150
-                    repeat: true
-                    property int ticks: 0
-                    onTriggered: {
-                        updateBlur();
-                        ticks += 1;
-                        if (ticks >= 10) {
-                            ticks = 0;
-                            stop();
-                        }
-                    }
-                }' \
-          --replace-fail \
-            'interval: 1200' \
-            'interval: 16' \
-          --replace-fail \
-            'repeat: false // Lo hacemos repetir hasta que encuentre el contenedor' \
-            'repeat: true // Retry quickly until containmentItem is attached' \
-          --replace-fail \
-            'readonly property int maxStep: 5' \
-            'readonly property int maxStep: 60' \
-          --replace-fail \
-            'top: parent.top' \
-            'top: parent.top; topMargin: (!tasks.vertical && Plasmoid.location === PlasmaCore.Types.BottomEdge && Plasmoid.configuration.skinName === "No background") ? -11 : 0'
-
-        # Replace stretched SVG dash indicator with a crisp round macOS dot on "No background" skin
-        # and disable the redundant startup loading spinner (since the icon already bounces).
-        substituteInPlace package/contents/ui/Task.qml \
-          --replace-fail \
-            'imagePath: (Plasmoid.configuration.skinName === "Default Plasma") ? "widgets/tasks" : tasks.skinParams.imagetask' \
-            'opacity: (Plasmoid.configuration.skinName === "No background") ? 0.0 : 1.0; imagePath: (Plasmoid.configuration.skinName === "Default Plasma") ? "widgets/tasks" : tasks.skinParams.imagetask' \
-          --replace-fail \
-            'active: model.IsStartup' \
-            'active: false'
-        awk '
-          /source: "TaskProgressOverlay.qml"/ {
-            print
-            getline
-            print
-            print "    Rectangle {"
-            print "        visible: !inPopup && !task.model.IsLauncher && Plasmoid.configuration.skinName === \"No background\" && !tasksRoot.vertical"
-            print "        width: 4.5"
-            print "        height: 4.5"
-            print "        radius: 2.25"
-            print "        antialiasing: true"
-            print "        anchors.horizontalCenter: iconBox.horizontalCenter"
-            print "        anchors.top: iconBox.bottom"
-            print "        anchors.topMargin: -2"
-            print "        color: \"#f4f6f9\""
-            print "        opacity: task.model.IsActive ? 0.96 : (task.model.IsMinimized ? 0.48 : 0.80)"
-            print "    }"
-            next
-          }
-          { print }
-        ' package/contents/ui/Task.qml > package/contents/ui/Task.qml.new
-        mv package/contents/ui/Task.qml.new package/contents/ui/Task.qml
+        }
+    }
+    BADGE_EOF
   '';
 
   meta = {

@@ -41,6 +41,43 @@ enum {
 	NT_FKI_CALL_CPU_COUNT     = 29,	/* returns active NT vCPU count in *ret */
 	NT_FKI_CALL_START_AP      = 30,	/* a1 = struct nt_fki_start_ap_req *; returns 1 on success */
 	NT_FKI_CALL_SEND_IPI      = 31,	/* a1 = target NT CPU bitmask, a2 = kind/irql */
+	NT_FKI_CALL_MEM_ALLOC     = 32,	/* a1 = struct nt_fki_mem_chunk *arr, a2 = max_chunks; *ret = count */
+	NT_FKI_CALL_MEM_FREE      = 33,	/* a1 = 2 MiB-aligned PA, a2 = size (2 MiB); *ret = 1 on success */
+};
+
+/* Dynamic shared RAM layout in PML4[509] PDPT[254..255] */
+#define NT_DYN_META_MAGIC     0x544E594452414D31ULL /* "TNYDRAM1" */
+#define NT_DYN_META_BASE      0xfffffebf80000000ULL /* PDPT[254] + 0x00000: 4 KiB shared control block */
+#define NT_DYN_BITMAP_VA      0xfffffebf80010000ULL /* PDPT[254] + 0x10000: 16 KiB ChunkOwned (1 bit / 2 MiB, 256 GiB) */
+#define NT_DYN_EXEC_VA        0xfffffebf80100000ULL /* PDPT[254] + 0x100000: sparse ExecClean bitmap */
+#define NT_DYN_PFN_VA         0xfffffebfc0000000ULL /* PDPT[255]: 1 GiB sparse MI_PFN[Frame] (40B/frame -> 100 GiB PA) */
+#define NT_DYN_MAX_FRAME      26214400ULL           /* 100 GiB max PFN (26,214,400 * 40 = 1,048,576,000 < 1 GiB) */
+#define NT_DYN_MAX_PA         (NT_DYN_MAX_FRAME << 12)
+#define NT_DYN_CHUNK_SHIFT    21U
+#define NT_DYN_CHUNK_BYTES    (1ULL << NT_DYN_CHUNK_SHIFT) /* 2 MiB */
+#define NT_DYN_CHUNK_FRAMES   (NT_DYN_CHUNK_BYTES >> 12)   /* 512 frames */
+
+struct nt_fki_mem_chunk {
+	uint64_t pa;
+	uint64_t size;
+};
+
+struct nt_dyn_mem_meta {
+	uint64_t magic;
+	uint64_t pfn_va;
+	uint64_t exec_clean_va;
+	uint64_t chunk_bitmap_va;
+	uint64_t max_frame;
+	uint64_t host_total_bytes;
+	uint64_t soft_max_mb;
+	uint64_t init_mb;
+	volatile int64_t reclaim_req_chunks;
+	volatile int64_t reclaim_done_chunks;
+	volatile int64_t cur_dyn_chunks;
+	volatile int64_t cur_free_pages;
+	volatile int64_t total_grows;
+	volatile int64_t total_shrinks;
+	volatile uint64_t boot_chunk_count;
 };
 
 struct nt_fki_net_info {

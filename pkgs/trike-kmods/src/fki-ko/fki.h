@@ -365,6 +365,22 @@ int fki_dom_winsurf_register(struct fki_domain *dom, const char *devname, unsign
 void fki_dom_winsurf_unregister(struct fki_domain *dom);
 void *fki_dom_winsurf_va(struct fki_domain *dom, unsigned long *out_bytes);
 int fki_ivshmem_slice(unsigned long offset, unsigned long bytes, fki_u64 *out_pa, void **out_va);
+
+/* Dynamic shared RAM pool (normal Linux buddy allocator, zero CMA) + Linux shrinker */
+int fki_chunk_alloc(unsigned int order, struct fki_region *r);
+int fki_chunk_alloc_meta(unsigned int order, struct fki_region *r);
+void fki_chunk_free(struct fki_region *r);
+fki_u64 fki_host_mem_total_bytes(void);
+fki_u64 fki_host_mem_avail_bytes(void);
+fki_u64 fki_dyn_mem_bytes(void);
+typedef unsigned long (*fki_shrink_cb_t)(void *ctx, unsigned long nr_to_scan, int do_scan);
+void *fki_shrinker_add(const char *name, fki_shrink_cb_t cb, void *ctx);
+void fki_shrinker_del(void *handle);
+int fki_chunk_split_alloc(unsigned int order, struct fki_region *r, int is_meta);
+void fki_split_page_free(fki_u64 pa);
+void *fki_phys_to_virt(fki_u64 pa);
+void *fki_kvzalloc(unsigned long size);
+void fki_kvfree(void *ptr);
 #ifdef __cplusplus
 }
 #endif

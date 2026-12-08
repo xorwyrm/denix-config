@@ -17,7 +17,12 @@
 #include <linux/smp.h>
 #include <asm/current.h>
 #include <asm/desc.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/vmalloc.h>
+#include <asm/io.h>
 #include "../fki-ko/fki.h"
 #include "nt_fki_abi.h"
 #include "pe_loader.h"
@@ -97,6 +102,12 @@ static char *load_options = "/DEBUG /DEBUGGER=WINDBG /DEBUGPORT=COM1 /SYNCLOG";
 module_param(load_options, charp, 0444);
 static int ram_mb = 128;
 module_param(ram_mb, int, 0444);
+static int dyn_ram = 1;
+module_param(dyn_ram, int, 0444);
+static int init_mb = 128;
+module_param(init_mb, int, 0444);
+static int max_ram_mb = 0;
+module_param(max_ram_mb, int, 0644);
 static int stop_at_hal_init0 = 1;
 module_param(stop_at_hal_init0, int, 0444);
 static int stop_at_phase1 = 0;
@@ -139,7 +150,38 @@ static int nt_resources_live;
 static int nt_chan0_open;
 static int nt_chan1_open;
 
-static struct fki_region nt_ram;
+#define NT_BOOT_CHUNKS        16U	/* 16 x 2 MiB = 32 MiB boot block (zero CMA) */
+#define NT_DYN_MAX_CHUNKS     8192U	/* up to 16 GiB dynamic 2 MiB chunks */
+#define NT_PT_MAX_SLABS       64U	/* up to 64 x 2 MiB self-mapping PT slabs */
+#define NT_EXEC_MAX_PAGES     1024U	/* up to 1024 x 4 KiB ExecClean pages (128 GiB PA) */
+#define NT_FREE_PT_STACK_MAX  16384U
+
+struct nt_dyn_chunk_rec {
+	struct fki_region mem;
+	struct fki_region pfn_pages[5];	/* 512 * 40 == 5 * 4096 exact private PFN pages */
+	u64 direct_pt_pa;
+	bool in_use;
+	bool boot_pinned;
+	bool init_free;
+};
+
+static struct fki_region nt_boot_chunks[NT_BOOT_CHUNKS];
+static unsigned int nt_boot_chunks_alloc;
+static struct nt_dyn_chunk_rec *nt_dyn_recs;
+static DEFINE_MUTEX(nt_dyn_lock);
+static struct fki_region nt_pt_slabs[NT_PT_MAX_SLABS];
+static unsigned int nt_pt_slabs_cnt;
+static struct fki_region nt_exec_pages[NT_EXEC_MAX_PAGES];
+static unsigned int nt_exec_pages_cnt;
+static u64 *nt_free_pt_stack;
+static unsigned int nt_free_pt_sp;
+
+static struct nt_dyn_mem_meta *nt_dyn_meta;
+static u64 nt_dyn_meta_pa;
+static u32 *nt_chunk_bitmap;		/* 16 KiB = 131072 bits (256 GiB PA) */
+static u64 nt_chunk_bitmap_pa[4];
+static void *nt_shrinker_handle;
+
 static struct fki_region nt_fb_mem;
 static int nt_fb_is_ivshmem;
 static void *nt_fb_file;
@@ -149,12 +191,69 @@ static void *nt_winsurf_va;
 static unsigned long nt_winsurf_bytes;
 static void *nt_input_file;
 static fki_u64 nt_input_pos;
-static u64 nt_pml4_off;		/* offset inside nt_ram of NT's private PML4 */
-static u64 nt_shared_page_off;	/* offset inside nt_ram of KI_USER_SHARED_DATA page */
-static u64 nt_pt_cur_off;	/* bump cursor inside [NT_PT_POOL_OFF .. NT_FREE_RAM_OFF) */
+static u64 nt_pml4_pa;			/* physical address of NT's private PML4 */
+static u64 *nt_pml4_va;			/* Linux direct-map VA of NT's private PML4 */
+static u64 nt_shared_page_pa;		/* physical address of KI_USER_SHARED_DATA page */
+static u64 nt_pt_cur_off;		/* bump cursor inside [NT_PT_POOL_OFF .. NT_FREE_RAM_OFF) */
 static unsigned long long *nt_shared_l1;
 static int nt_shared_installed;
 static int nt_pml4_installed;
+
+static int nt_dyn_cur_mb_get(char *buf, const struct kernel_param *kp)
+{
+	s64 chunks = nt_dyn_meta ? READ_ONCE(nt_dyn_meta->cur_dyn_chunks) : 0;
+	return sprintf(buf, "%lld\n", (chunks + (s64)nt_boot_chunks_alloc) * 2LL);
+}
+static const struct kernel_param_ops nt_dyn_cur_mb_ops = { .get = nt_dyn_cur_mb_get };
+module_param_cb(dyn_cur_mb, &nt_dyn_cur_mb_ops, NULL, 0444);
+
+static int nt_dyn_grows_get(char *buf, const struct kernel_param *kp)
+{
+	s64 v = nt_dyn_meta ? READ_ONCE(nt_dyn_meta->total_grows) : 0;
+	return sprintf(buf, "%lld\n", v);
+}
+static const struct kernel_param_ops nt_dyn_grows_ops = { .get = nt_dyn_grows_get };
+module_param_cb(dyn_grows, &nt_dyn_grows_ops, NULL, 0444);
+
+static int nt_dyn_shrinks_get(char *buf, const struct kernel_param *kp)
+{
+	s64 v = nt_dyn_meta ? READ_ONCE(nt_dyn_meta->total_shrinks) : 0;
+	return sprintf(buf, "%lld\n", v);
+}
+static const struct kernel_param_ops nt_dyn_shrinks_ops = { .get = nt_dyn_shrinks_get };
+module_param_cb(dyn_shrinks, &nt_dyn_shrinks_ops, NULL, 0444);
+
+static int nt_reclaim_mb_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long mb = 0;
+	int err = kstrtoul(val, 10, &mb);
+	if (err)
+		return err;
+	if (nt_dyn_meta && mb > 0) {
+		s64 chunks = (s64)((mb + 1UL) >> 1);
+		__atomic_add_fetch(&nt_dyn_meta->reclaim_req_chunks, chunks, __ATOMIC_SEQ_CST);
+		if (nt_dom) {
+			int i;
+			for (i = 0; i < nt_ncpus; i++) {
+				WRITE_ONCE(nt_cpu_states[i].ipi_wake, 1U);
+				smp_mb();
+				fki_dom_kick_cpu(nt_dom, nt_cpu_states[i].linux_cpu);
+			}
+		}
+	}
+	return 0;
+}
+static int nt_reclaim_mb_get(char *buf, const struct kernel_param *kp)
+{
+	s64 req = nt_dyn_meta ? READ_ONCE(nt_dyn_meta->reclaim_req_chunks) : 0;
+	s64 done = nt_dyn_meta ? READ_ONCE(nt_dyn_meta->reclaim_done_chunks) : 0;
+	return sprintf(buf, "req_mb=%lld done_mb=%lld\n", req * 2LL, done * 2LL);
+}
+static const struct kernel_param_ops nt_reclaim_mb_ops = {
+	.set = nt_reclaim_mb_set,
+	.get = nt_reclaim_mb_get,
+};
+module_param_cb(reclaim_mb, &nt_reclaim_mb_ops, NULL, 0644);
 
 static void *ntos_blob, *hal_blob, *hive_blob, *disk_drv_blob, *fs_drv_blob;
 static void *nls_ansi_blob, *nls_oem_blob, *nls_uni_blob;
@@ -268,25 +367,111 @@ static void nt_log_flush(void)
 		nt_emit_line(line, llen);
 }
 
-/* ---- Page table builder inside nt_ram[NT_PT_POOL_OFF .. NT_FREE_RAM_OFF) ---- */
+/* ---- Dynamic shared RAM & page table builder (zero CMA!) ---- */
 
-static u64 *nt_pt_va(u64 off)
+static inline u64 nt_boot_pa(u64 off)
 {
-	return (u64 *)((u8 *)nt_ram.va + off);
+	unsigned int idx = (unsigned int)(off >> 21);
+	return nt_boot_chunks[idx].pa + (off & 0x1fffffULL);
 }
 
-static u64 nt_pt_alloc_page(u64 *pa_out)
+static inline void *nt_boot_ptr(u64 off)
 {
-	u64 off;
+	unsigned int idx = (unsigned int)(off >> 21);
+	return (u8 *)nt_boot_chunks[idx].va + (off & 0x1fffffULL);
+}
+
+static u64 *nt_pt_alloc_boot_page(u64 *pa_out)
+{
+	u64 off, pa;
+	u64 *va;
 
 	if (nt_pt_cur_off + 4096ULL > NT_FREE_RAM_OFF)
-		return 0;
+		return NULL;
 	off = nt_pt_cur_off;
 	nt_pt_cur_off += 4096ULL;
-	memset(nt_pt_va(off), 0, 4096);
+	pa = nt_boot_pa(off);
+	va = (u64 *)nt_boot_ptr(off);
+	memset(va, 0, 4096);
 	if (pa_out)
-		*pa_out = nt_ram.pa + off;
-	return off;
+		*pa_out = pa;
+	return va;
+}
+
+static int nt_pt_refill_slab_locked(void)
+{
+	struct fki_region slab;
+	u64 *pdpt, *pd, *pt;
+	u64 slab_pa, pt_pa, pd_pa = 0;
+	unsigned int i3, i2, first_free = 1, k;
+	int err;
+
+	if (nt_pt_slabs_cnt >= NT_PT_MAX_SLABS || !nt_pml4_va || !nt_free_pt_stack)
+		return -ENOMEM;
+
+	err = fki_chunk_alloc_meta(9, &slab);
+	if (err)
+		return err;
+	if (slab.pa + slab.size > NT_DYN_MAX_PA) {
+		fki_chunk_free(&slab);
+		return -ERANGE;
+	}
+	nt_pt_slabs[nt_pt_slabs_cnt++] = slab;
+	slab_pa = slab.pa;
+
+	pdpt = (u64 *)phys_to_virt(nt_pml4_va[509] & 0x000ffffffffff000ULL);
+	i3 = (unsigned int)(((NT_DIRECT_BASE + slab_pa) >> 30) & 511U);
+	i2 = (unsigned int)(((NT_DIRECT_BASE + slab_pa) >> 21) & 511U);
+
+	if (!(pdpt[i3] & X86_PTE_P)) {
+		pd_pa = slab_pa + 4096ULL;
+		memset((u8 *)slab.va + 4096, 0, 4096);
+		pdpt[i3] = (pd_pa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A;
+		first_free = 2;
+	}
+	pd = (u64 *)phys_to_virt(pdpt[i3] & 0x000ffffffffff000ULL);
+	pt_pa = slab_pa;
+	pt = (u64 *)slab.va;
+	memset(pt, 0, 4096);
+	for (k = 0; k < 512; k++) {
+		u64 p = slab_pa + ((u64)k << 12);
+		pt[k] = (p & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX;
+	}
+	smp_wmb();
+	pd[i2] = (pt_pa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A;
+	smp_wmb();
+
+	for (k = first_free; k < 512 && nt_free_pt_sp < NT_FREE_PT_STACK_MAX; k++)
+		nt_free_pt_stack[nt_free_pt_sp++] = slab_pa + ((u64)k << 12);
+
+	return 0;
+}
+
+static u64 *nt_pt_alloc_page_locked(u64 *pa_out)
+{
+	u64 *va;
+	u64 pa;
+
+	if (nt_free_pt_sp > 0) {
+		pa = nt_free_pt_stack[--nt_free_pt_sp];
+		va = (u64 *)phys_to_virt(pa);
+		memset(va, 0, 4096);
+		if (pa_out)
+			*pa_out = pa;
+		return va;
+	}
+	va = nt_pt_alloc_boot_page(pa_out);
+	if (va)
+		return va;
+	if (nt_pt_refill_slab_locked() == 0 && nt_free_pt_sp > 0) {
+		pa = nt_free_pt_stack[--nt_free_pt_sp];
+		va = (u64 *)phys_to_virt(pa);
+		memset(va, 0, 4096);
+		if (pa_out)
+			*pa_out = pa;
+		return va;
+	}
+	return NULL;
 }
 
 static int nt_pt_map_4k(u64 *pml4, u64 va, u64 pa, u64 flags)
@@ -296,65 +481,378 @@ static int nt_pt_map_4k(u64 *pml4, u64 va, u64 pa, u64 flags)
 	unsigned int i2 = (va >> 21) & 511U;
 	unsigned int i1 = (va >> 12) & 511U;
 	u64 *pdpt, *pd, *pt;
-	u64 tpa, toff;
+	u64 tpa;
 
 	if (!(pml4[i4] & X86_PTE_P)) {
-		toff = nt_pt_alloc_page(&tpa);
-		if (!toff)
+		if (!nt_pt_alloc_page_locked(&tpa))
 			return -ENOMEM;
 		pml4[i4] = (tpa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A;
 	}
-	pdpt = nt_pt_va((pml4[i4] & 0x000ffffffffff000ULL) - nt_ram.pa);
+	pdpt = (u64 *)phys_to_virt(pml4[i4] & 0x000ffffffffff000ULL);
 
 	if (!(pdpt[i3] & X86_PTE_P)) {
-		toff = nt_pt_alloc_page(&tpa);
-		if (!toff)
+		if (!nt_pt_alloc_page_locked(&tpa))
 			return -ENOMEM;
 		pdpt[i3] = (tpa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A;
 	}
-	pd = nt_pt_va((pdpt[i3] & 0x000ffffffffff000ULL) - nt_ram.pa);
+	pd = (u64 *)phys_to_virt(pdpt[i3] & 0x000ffffffffff000ULL);
 
 	if (!(pd[i2] & X86_PTE_P)) {
-		toff = nt_pt_alloc_page(&tpa);
-		if (!toff)
+		if (!nt_pt_alloc_page_locked(&tpa))
 			return -ENOMEM;
 		pd[i2] = (tpa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A;
 	}
-	pt = nt_pt_va((pd[i2] & 0x000ffffffffff000ULL) - nt_ram.pa);
+	pt = (u64 *)phys_to_virt(pd[i2] & 0x000ffffffffff000ULL);
 
 	pt[i1] = (pa & ~0xfffULL) | flags;
 	return 0;
 }
 
+static void nt_pt_unmap_4k(u64 *pml4, u64 va)
+{
+	unsigned int i4 = (va >> 39) & 511U;
+	unsigned int i3 = (va >> 30) & 511U;
+	unsigned int i2 = (va >> 21) & 511U;
+	unsigned int i1 = (va >> 12) & 511U;
+	u64 *pdpt, *pd, *pt;
+
+	if (!(pml4[i4] & X86_PTE_P)) return;
+	pdpt = (u64 *)phys_to_virt(pml4[i4] & 0x000ffffffffff000ULL);
+	if (!(pdpt[i3] & X86_PTE_P)) return;
+	pd = (u64 *)phys_to_virt(pdpt[i3] & 0x000ffffffffff000ULL);
+	if (!(pd[i2] & X86_PTE_P)) return;
+	pt = (u64 *)phys_to_virt(pd[i2] & 0x000ffffffffff000ULL);
+	WRITE_ONCE(pt[i1], 0);
+}
+
+static u64 nt_pt_lookup_4k(u64 *pml4, u64 va)
+{
+	unsigned int i4 = (va >> 39) & 511U;
+	unsigned int i3 = (va >> 30) & 511U;
+	unsigned int i2 = (va >> 21) & 511U;
+	unsigned int i1 = (va >> 12) & 511U;
+	u64 *pdpt, *pd, *pt;
+
+	if (!(pml4[i4] & X86_PTE_P)) return 0;
+	pdpt = (u64 *)phys_to_virt(pml4[i4] & 0x000ffffffffff000ULL);
+	if (!(pdpt[i3] & X86_PTE_P)) return 0;
+	pd = (u64 *)phys_to_virt(pdpt[i3] & 0x000ffffffffff000ULL);
+	if (!(pd[i2] & X86_PTE_P)) return 0;
+	pt = (u64 *)phys_to_virt(pd[i2] & 0x000ffffffffff000ULL);
+	return pt[i1];
+}
+
+static inline void nt_chunk_bitmap_set(u64 pa)
+{
+	u64 bit = pa >> NT_DYN_CHUNK_SHIFT;
+	if (nt_chunk_bitmap && bit < 131072ULL)
+		__atomic_or_fetch(&nt_chunk_bitmap[bit >> 5], 1U << (bit & 31U), __ATOMIC_RELEASE);
+}
+
+static inline void nt_chunk_bitmap_clear(u64 pa)
+{
+	u64 bit = pa >> NT_DYN_CHUNK_SHIFT;
+	if (nt_chunk_bitmap && bit < 131072ULL)
+		__atomic_and_fetch(&nt_chunk_bitmap[bit >> 5], ~(1U << (bit & 31U)), __ATOMIC_RELEASE);
+}
+
+static int nt_ensure_exec_clean_page_locked(u64 base_frame)
+{
+	u64 page_va = NT_DYN_EXEC_VA + (((base_frame >> 3) & ~4095ULL));
+	struct fki_region pg;
+	int err;
+
+	if (nt_pt_lookup_4k(nt_pml4_va, page_va) & X86_PTE_P)
+		return 0;
+	if (nt_exec_pages_cnt >= NT_EXEC_MAX_PAGES)
+		return -ENOMEM;
+	err = fki_chunk_alloc_meta(0, &pg);
+	if (err)
+		return err;
+	err = nt_pt_map_4k(nt_pml4_va, page_va, pg.pa,
+			   X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX);
+	if (err) {
+		fki_chunk_free(&pg);
+		return err;
+	}
+	nt_exec_pages[nt_exec_pages_cnt++] = pg;
+	return 0;
+}
+
+static int nt_map_chunk_into_nt_locked(u64 pa, struct fki_region pfn_pages[5], u64 *out_direct_pt_pa)
+{
+	u64 base_frame = pa >> 12;
+	u64 pfn_va_base = NT_DYN_PFN_VA + base_frame * 40ULL;
+	u64 *pdpt, *pd, *pt;
+	u64 pt_pa = 0, pd_pa = 0;
+	unsigned int i3, i2, k;
+	int err;
+
+	err = nt_ensure_exec_clean_page_locked(base_frame);
+	if (err)
+		return err;
+
+	for (k = 0; k < 5; k++) {
+		err = fki_chunk_alloc_meta(0, &pfn_pages[k]);
+		if (err)
+			goto err_pfn;
+		err = nt_pt_map_4k(nt_pml4_va, pfn_va_base + ((u64)k << 12), pfn_pages[k].pa,
+				   X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX);
+		if (err) {
+			fki_chunk_free(&pfn_pages[k]);
+			goto err_pfn;
+		}
+	}
+
+	pdpt = (u64 *)phys_to_virt(nt_pml4_va[509] & 0x000ffffffffff000ULL);
+	i3 = (unsigned int)(((NT_DIRECT_BASE + pa) >> 30) & 511U);
+	i2 = (unsigned int)(((NT_DIRECT_BASE + pa) >> 21) & 511U);
+
+	if (!(pdpt[i3] & X86_PTE_P)) {
+		if (!nt_pt_alloc_page_locked(&pd_pa)) {
+			err = -ENOMEM;
+			k = 5;
+			goto err_pfn;
+		}
+		pdpt[i3] = (pd_pa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A;
+	}
+	pd = (u64 *)phys_to_virt(pdpt[i3] & 0x000ffffffffff000ULL);
+
+	if (pd[i2] & X86_PTE_P) {
+		pt_pa = pd[i2] & 0x000ffffffffff000ULL;
+		pt = (u64 *)phys_to_virt(pt_pa);
+	} else {
+		pt = nt_pt_alloc_page_locked(&pt_pa);
+		if (!pt) {
+			err = -ENOMEM;
+			k = 5;
+			goto err_pfn;
+		}
+	}
+	for (k = 0; k < 512; k++) {
+		u64 p = pa + ((u64)k << 12);
+		pt[k] = (p & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX;
+	}
+	smp_wmb();
+	if (!(pd[i2] & X86_PTE_P))
+		pd[i2] = (pt_pa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A;
+	smp_wmb();
+
+	if (out_direct_pt_pa)
+		*out_direct_pt_pa = pt_pa;
+
+	nt_chunk_bitmap_set(pa);
+	return 0;
+
+err_pfn:
+	while (k-- > 0) {
+		nt_pt_unmap_4k(nt_pml4_va, pfn_va_base + ((u64)k << 12));
+		fki_chunk_free(&pfn_pages[k]);
+	}
+	return err;
+}
+
+static u64 nt_soft_max_chunks(void)
+{
+	u64 host_mb = fki_host_mem_total_bytes() >> 20;
+	u64 cap_mb;
+
+	if (max_ram_mb > 0) {
+		cap_mb = (u64)max_ram_mb;
+	} else {
+		cap_mb = (host_mb * 3ULL) / 4ULL;
+		if ((u64)ram_mb > cap_mb && (u64)ram_mb < host_mb)
+			cap_mb = (u64)ram_mb;
+	}
+	if (cap_mb < 64ULL)
+		cap_mb = 64ULL;
+	if ((cap_mb >> 1) > NT_DYN_MAX_CHUNKS)
+		cap_mb = (u64)NT_DYN_MAX_CHUNKS << 1;
+	return cap_mb >> 1;
+}
+
+static int nt_dyn_alloc_one_locked(bool init_free, u64 *out_pa)
+{
+	struct nt_dyn_chunk_rec *rec = NULL;
+	unsigned int i;
+	int err;
+
+	if (!nt_dyn_recs || !nt_dyn_meta)
+		return -EINVAL;
+	if (!init_free && (u64)(READ_ONCE(nt_dyn_meta->cur_dyn_chunks) + nt_boot_chunks_alloc) >= nt_soft_max_chunks())
+		return -ENOMEM;
+
+	for (i = 0; i < NT_DYN_MAX_CHUNKS; i++) {
+		if (!nt_dyn_recs[i].in_use) {
+			rec = &nt_dyn_recs[i];
+			break;
+		}
+	}
+	if (!rec)
+		return -ENOMEM;
+
+	memset(rec, 0, sizeof(*rec));
+	err = init_free ? fki_chunk_alloc_meta(9, &rec->mem) : fki_chunk_alloc(9, &rec->mem);
+	if (err)
+		return err;
+	if (rec->mem.pa + rec->mem.size > NT_DYN_MAX_PA) {
+		fki_chunk_free(&rec->mem);
+		return -ERANGE;
+	}
+
+	err = nt_map_chunk_into_nt_locked(rec->mem.pa, rec->pfn_pages, &rec->direct_pt_pa);
+	if (err) {
+		fki_chunk_free(&rec->mem);
+		return err;
+	}
+	rec->in_use = true;
+	rec->boot_pinned = false;
+	rec->init_free = init_free;
+	__atomic_add_fetch(&nt_dyn_meta->cur_dyn_chunks, 1, __ATOMIC_SEQ_CST);
+	if (!init_free)
+		__atomic_add_fetch(&nt_dyn_meta->total_grows, 1, __ATOMIC_SEQ_CST);
+	if (out_pa)
+		*out_pa = rec->mem.pa;
+	return 0;
+}
+
+static int nt_dyn_free_one_locked(u64 pa)
+{
+	struct nt_dyn_chunk_rec *rec = NULL;
+	u64 base_frame = pa >> 12;
+	u64 pfn_va_base = NT_DYN_PFN_VA + base_frame * 40ULL;
+	u64 *pdpt, *pd;
+	unsigned int i, i3, i2, k;
+	u64 pt_pa = 0;
+
+	if (!nt_dyn_recs || !nt_dyn_meta || (pa & (NT_DYN_CHUNK_BYTES - 1)))
+		return -EINVAL;
+
+	for (i = 0; i < NT_DYN_MAX_CHUNKS; i++) {
+		if (nt_dyn_recs[i].in_use && nt_dyn_recs[i].mem.pa == pa) {
+			rec = &nt_dyn_recs[i];
+			break;
+		}
+	}
+	if (!rec || rec->boot_pinned)
+		return -ENOENT;
+
+	nt_chunk_bitmap_clear(pa);
+	smp_mb();
+
+	pdpt = (u64 *)phys_to_virt(nt_pml4_va[509] & 0x000ffffffffff000ULL);
+	i3 = (unsigned int)(((NT_DIRECT_BASE + pa) >> 30) & 511U);
+	i2 = (unsigned int)(((NT_DIRECT_BASE + pa) >> 21) & 511U);
+	if (pdpt[i3] & X86_PTE_P) {
+		pd = (u64 *)phys_to_virt(pdpt[i3] & 0x000ffffffffff000ULL);
+		if (pd[i2] & X86_PTE_P) {
+			pt_pa = pd[i2] & 0x000ffffffffff000ULL;
+			WRITE_ONCE(pd[i2], 0);
+		}
+	}
+
+	for (k = 0; k < 5; k++)
+		nt_pt_unmap_4k(nt_pml4_va, pfn_va_base + ((u64)k << 12));
+
+	fki_tlb_flush_all();
+
+	if (pt_pa && nt_free_pt_stack && nt_free_pt_sp < NT_FREE_PT_STACK_MAX)
+		nt_free_pt_stack[nt_free_pt_sp++] = pt_pa;
+	for (k = 0; k < 5; k++)
+		fki_chunk_free(&rec->pfn_pages[k]);
+	fki_chunk_free(&rec->mem);
+
+	rec->in_use = false;
+	__atomic_sub_fetch(&nt_dyn_meta->cur_dyn_chunks, 1, __ATOMIC_SEQ_CST);
+	__atomic_add_fetch(&nt_dyn_meta->total_shrinks, 1, __ATOMIC_SEQ_CST);
+	return 0;
+}
+
+static unsigned long nt_shrink_cb(void *ctx, unsigned long nr_to_scan, int do_scan)
+{
+	s64 free_pages, free_chunks, cur_chunks, floor_chunks, reclaimable;
+
+	(void)ctx;
+	if (!nt_dyn_meta || atomic_read(&nt_aborted))
+		return do_scan ? SHRINK_STOP : 0;
+
+	cur_chunks = READ_ONCE(nt_dyn_meta->cur_dyn_chunks);
+	floor_chunks = 16;
+	if (cur_chunks <= floor_chunks)
+		return do_scan ? SHRINK_STOP : 0;
+
+	free_pages = READ_ONCE(nt_dyn_meta->cur_free_pages);
+	free_chunks = (free_pages > 4096) ? ((free_pages - 4096) >> 9) : 0;
+	reclaimable = min_t(s64, free_chunks, cur_chunks - floor_chunks);
+	if (reclaimable <= 0)
+		return do_scan ? SHRINK_STOP : 0;
+
+	if (!do_scan)
+		return (unsigned long)reclaimable;
+
+	{
+		s64 want = min_t(s64, (s64)nr_to_scan, reclaimable);
+		s64 pending = READ_ONCE(nt_dyn_meta->reclaim_req_chunks) -
+			      READ_ONCE(nt_dyn_meta->reclaim_done_chunks);
+		if (want > 16)
+			want = 16;
+		if (pending < want) {
+			__atomic_add_fetch(&nt_dyn_meta->reclaim_req_chunks, want - pending, __ATOMIC_SEQ_CST);
+			if (nt_dom) {
+				int i;
+				for (i = 0; i < nt_ncpus; i++) {
+					WRITE_ONCE(nt_cpu_states[i].ipi_wake, 1U);
+					smp_mb();
+					fki_dom_kick_cpu(nt_dom, nt_cpu_states[i].linux_cpu);
+				}
+			}
+		}
+		return SHRINK_STOP;
+	}
+}
+
 static void nt_sync_kernel_pml4_to_linux(void)
 {
-	u64 *pml4 = nt_pt_va(nt_pml4_off);
 	unsigned int slot;
 	unsigned long flags;
 
+	if (!nt_pml4_va)
+		return;
 	raw_spin_lock_irqsave(&nt_pml4_lock, flags);
 	for (slot = NT_PML4_FIRST; slot <= NT_PML4_LAST; slot++) {
-		u64 desc = READ_ONCE(pml4[slot]);
+		u64 desc = READ_ONCE(nt_pml4_va[slot]);
 		if (desc & X86_PTE_P)
 			fki_pml4_set(slot, desc);
 	}
 	raw_spin_unlock_irqrestore(&nt_pml4_lock, flags);
 }
 
+static void nt_window_teardown(void);
+
 static int nt_window_setup(unsigned long bytes)
 {
-	unsigned long n2m = (bytes + (2UL << 20) - 1) >> 21;
+	unsigned long target_init_mb, init_dyn_chunks;
 	u64 *pml4, *spd, *spt;
-	u64 pml4_pa, shared_pa, spd_pa, spt_pa, spd_off, spt_off, off;
+	u64 spd_pa, spt_pa, off;
 	fki_u64 sl1_pa = 0;
+	unsigned int i;
 	int err;
 
-	if (n2m < 32)
-		n2m = 32;	/* minimum 64 MiB */
-	if (n2m > 2048)
-		n2m = 2048;
+	if (dyn_ram) {
+		target_init_mb = (init_mb >= 64) ? (unsigned long)init_mb : 64UL;
+		if ((bytes >> 20) >= 64 && (bytes >> 20) < target_init_mb)
+			target_init_mb = bytes >> 20;
+	} else {
+		target_init_mb = (bytes + (2UL << 20) - 1) >> 20;
+		if (target_init_mb < 64UL)
+			target_init_mb = 64UL;
+	}
+	init_dyn_chunks = (target_init_mb > 32UL) ? ((target_init_mb - 32UL) >> 1) : 16UL;
+	if (init_dyn_chunks < 16UL)
+		init_dyn_chunks = 16UL;
+	if (init_dyn_chunks > NT_DYN_MAX_CHUNKS)
+		init_dyn_chunks = NT_DYN_MAX_CHUNKS;
 
-	/* Claim PDPT[0] of PML4[495] via fki_window_l1 (coexists safely with Linux KASLR vmemmap) */
 	err = fki_window_l1(NT_SHARED_BASE, &nt_shared_l1, &sl1_pa);
 	if (err) {
 		nt_logs("nt: fki_window_l1(PML4[495]) failed");
@@ -365,33 +863,67 @@ static int nt_window_setup(unsigned long bytes)
 		return -EBUSY;
 	}
 
-	err = fki_contig_alloc(n2m << 21, &nt_ram);
-	if (err) {
-		nt_logkv("nt: fki_contig_alloc failed", (u64)(long)err);
-		return err;
+	nt_dyn_recs = kvzalloc(sizeof(*nt_dyn_recs) * NT_DYN_MAX_CHUNKS, GFP_KERNEL);
+	nt_free_pt_stack = kvzalloc(sizeof(*nt_free_pt_stack) * NT_FREE_PT_STACK_MAX, GFP_KERNEL);
+	if (!nt_dyn_recs || !nt_free_pt_stack) {
+		err = -ENOMEM;
+		goto err_fail;
 	}
-	memset(nt_ram.va, 0, nt_ram.size);
+
+	nt_boot_chunks_alloc = 0;
+	for (i = 0; i < NT_BOOT_CHUNKS; i++) {
+		err = fki_chunk_alloc_meta(9, &nt_boot_chunks[i]);
+		if (err) {
+			nt_logkv("nt: boot chunk alloc failed at idx", i);
+			goto err_fail;
+		}
+		if (nt_boot_chunks[i].pa + nt_boot_chunks[i].size > NT_DYN_MAX_PA) {
+			fki_chunk_free(&nt_boot_chunks[i]);
+			err = -ERANGE;
+			goto err_fail;
+		}
+		nt_boot_chunks_alloc = i + 1;
+	}
 
 	nt_pt_cur_off = NT_PT_POOL_OFF;
-	nt_pml4_off = nt_pt_alloc_page(&pml4_pa);
-	nt_shared_page_off = nt_pt_alloc_page(&shared_pa);
-	spd_off = nt_pt_alloc_page(&spd_pa);
-	spt_off = nt_pt_alloc_page(&spt_pa);
-	if (!nt_pml4_off || !nt_shared_page_off || !spd_off || !spt_off) {
+	nt_pml4_va = nt_pt_alloc_boot_page(&nt_pml4_pa);
+	if (!nt_pml4_va || !nt_pt_alloc_boot_page(&nt_shared_page_pa) ||
+	    !(spd = nt_pt_alloc_boot_page(&spd_pa)) ||
+	    !(spt = nt_pt_alloc_boot_page(&spt_pa))) {
 		err = -ENOMEM;
-		goto err_ram;
+		goto err_fail;
+	}
+	nt_dyn_meta = (struct nt_dyn_mem_meta *)nt_pt_alloc_boot_page(&nt_dyn_meta_pa);
+	if (!nt_dyn_meta) {
+		err = -ENOMEM;
+		goto err_fail;
+	}
+	for (i = 0; i < 4; i++) {
+		u64 *bp = nt_pt_alloc_boot_page(&nt_chunk_bitmap_pa[i]);
+		if (!bp) {
+			err = -ENOMEM;
+			goto err_fail;
+		}
+		if (i == 0)
+			nt_chunk_bitmap = (u32 *)bp;
 	}
 
-	/* 1. PML4[495] PDPT[0]: KI_USER_SHARED_DATA (1 page RW, NX, tables inside nt_ram) */
-	spt = nt_pt_va(spt_off);
-	spt[0] = (shared_pa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX;
-	spd = nt_pt_va(spd_off);
+	nt_dyn_meta->magic = NT_DYN_META_MAGIC;
+	nt_dyn_meta->pfn_va = NT_DYN_PFN_VA;
+	nt_dyn_meta->exec_clean_va = NT_DYN_EXEC_VA;
+	nt_dyn_meta->chunk_bitmap_va = NT_DYN_BITMAP_VA;
+	nt_dyn_meta->max_frame = NT_DYN_MAX_FRAME;
+	nt_dyn_meta->host_total_bytes = fki_host_mem_total_bytes();
+	nt_dyn_meta->soft_max_mb = nt_soft_max_chunks() * 2ULL;
+	nt_dyn_meta->init_mb = target_init_mb;
+	nt_dyn_meta->boot_chunk_count = NT_BOOT_CHUNKS;
+
+	spt[0] = (nt_shared_page_pa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX;
 	spd[0] = (spt_pa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A;
 	fki_window_set(&nt_shared_l1[0], (spd_pa & ~0xfffULL) | X86_PTE_P | X86_PTE_RW | X86_PTE_A);
 	nt_shared_installed = 1;
 
-	pml4 = nt_pt_va(nt_pml4_off);
-	/* Copy Linux + XNU upper half (including PML4[495] with our PDPT[0]), then clear NT's PML4[509] */
+	pml4 = nt_pml4_va;
 	fki_pml4_copy_upper(pml4);
 	{
 		unsigned int s;
@@ -399,63 +931,84 @@ static int nt_window_setup(unsigned long bytes)
 			pml4[s] = 0;
 	}
 
-	/* 2. PML4[509] PDPT[0]: boot data, ntoskrnl.exe, hal_fki.dll, drivers, SYSTEM hive ([0 .. NT_PT_POOL_OFF)) */
 	for (off = 0; off < NT_PT_POOL_OFF; off += 4096ULL) {
-		err = nt_pt_map_4k(pml4, NT_HIGH_BASE + off, nt_ram.pa + off,
+		err = nt_pt_map_4k(pml4, NT_HIGH_BASE + off, nt_boot_pa(off),
 				   X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D);
 		if (err)
-			goto err_shared;
+			goto err_fail;
 	}
 
-	/* 3. PML4[509] PDPT[256..]: 4 KiB direct physical map of entire nt_ram + PML4[495]'s PDPT page */
-	for (off = 0; off < nt_ram.size; off += 4096ULL) {
-		u64 pa = nt_ram.pa + off;
-		err = nt_pt_map_4k(pml4, NT_DIRECT_BASE + pa, pa,
+	err = nt_pt_map_4k(pml4, NT_DYN_META_BASE, nt_dyn_meta_pa,
+			   X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX);
+	if (err)
+		goto err_fail;
+	for (i = 0; i < 4; i++) {
+		err = nt_pt_map_4k(pml4, NT_DYN_BITMAP_VA + ((u64)i << 12), nt_chunk_bitmap_pa[i],
 				   X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX);
 		if (err)
-			goto err_shared;
+			goto err_fail;
 	}
+
+	for (i = 0; i < NT_BOOT_CHUNKS; i++) {
+		struct nt_dyn_chunk_rec *rec = &nt_dyn_recs[i];
+		rec->mem = nt_boot_chunks[i];
+		rec->in_use = true;
+		rec->boot_pinned = true;
+		rec->init_free = false;
+		err = nt_map_chunk_into_nt_locked(nt_boot_chunks[i].pa, rec->pfn_pages, &rec->direct_pt_pa);
+		if (err) {
+			rec->in_use = false;
+			goto err_fail;
+		}
+	}
+
 	err = nt_pt_map_4k(pml4, NT_DIRECT_BASE + sl1_pa, sl1_pa,
 			   X86_PTE_P | X86_PTE_RW | X86_PTE_A | X86_PTE_D | X86_PTE_NX);
 	if (err)
-		goto err_shared;
+		goto err_fail;
 
-	/* Install PML4[509] into Linux init_top_pgt (above KASLR vaddr_end=PML4[508], always free!) */
+	for (i = 0; i < init_dyn_chunks; i++) {
+		err = nt_dyn_alloc_one_locked(true, NULL);
+		if (err) {
+			if (i >= 16)
+				break;
+			goto err_fail;
+		}
+	}
+
 	err = fki_pml4_set(509, pml4[509]);
 	if (err) {
 		nt_logkv("nt: fki_pml4_set(509) failed", (u64)(long)err);
-		goto err_pml4;
+		goto err_fail;
 	}
 	nt_pml4_installed = 1;
 
+	if (dyn_ram)
+		nt_shrinker_handle = fki_shrinker_add("nt", nt_shrink_cb, NULL);
+
+	nt_logkv("nt: dynamic shared RAM enabled (zero CMA), init MiB",
+		 (u64)(nt_boot_chunks_alloc + (unsigned int)nt_dyn_meta->cur_dyn_chunks) * 2ULL);
+	nt_logkv("nt: dynamic shared RAM soft max MiB", nt_dyn_meta->soft_max_mb);
 	nt_logkv("nt: mapped PML4[509] window at", NT_HIGH_BASE);
 	nt_logkv("nt: mapped PML4[495] SharedUserData at", NT_SHARED_BASE);
-	nt_logkv("nt: mapped PML4[509] direct physmap at", NT_DIRECT_BASE + nt_ram.pa);
-	nt_logkv("nt: backing RAM physBase", nt_ram.pa);
-	nt_logkv("nt: backing RAM size", nt_ram.size);
-	nt_logkv("nt: private PML4 phys", pml4_pa);
+	nt_logkv("nt: sparse PFN DB VA", NT_DYN_PFN_VA);
+	nt_logkv("nt: private PML4 phys", nt_pml4_pa);
 	nt_logkv("nt: boot PT pages used", (nt_pt_cur_off - NT_PT_POOL_OFF) >> 12);
 	return 0;
 
-err_pml4:
-	{
-		unsigned int s;
-		for (s = NT_PML4_FIRST; s <= NT_PML4_LAST; s++)
-			fki_pml4_set(s, 0);
-	}
-err_shared:
-	if (nt_shared_installed && nt_shared_l1) {
-		fki_window_set(&nt_shared_l1[0], 0);
-		nt_shared_installed = 0;
-	}
-err_ram:
-	fki_contig_free(&nt_ram);
-	nt_ram.va = NULL;
+err_fail:
+	nt_window_teardown();
 	return err;
 }
 
 static void nt_window_teardown(void)
 {
+	unsigned int i, k;
+
+	if (nt_shrinker_handle) {
+		fki_shrinker_del(nt_shrinker_handle);
+		nt_shrinker_handle = NULL;
+	}
 	if (nt_shared_installed && nt_shared_l1) {
 		fki_window_set(&nt_shared_l1[0], 0);
 		nt_shared_installed = 0;
@@ -466,10 +1019,37 @@ static void nt_window_teardown(void)
 			fki_pml4_set(s, 0);
 		nt_pml4_installed = 0;
 	}
-	if (nt_ram.va) {
-		fki_contig_free(&nt_ram);
-		nt_ram.va = NULL;
+	if (nt_dyn_recs) {
+		for (i = 0; i < NT_DYN_MAX_CHUNKS; i++) {
+			if (!nt_dyn_recs[i].in_use)
+				continue;
+			for (k = 0; k < 5; k++)
+				fki_chunk_free(&nt_dyn_recs[i].pfn_pages[k]);
+			if (!nt_dyn_recs[i].boot_pinned)
+				fki_chunk_free(&nt_dyn_recs[i].mem);
+			nt_dyn_recs[i].in_use = false;
+		}
+		kvfree(nt_dyn_recs);
+		nt_dyn_recs = NULL;
 	}
+	for (i = 0; i < nt_exec_pages_cnt; i++)
+		fki_chunk_free(&nt_exec_pages[i]);
+	nt_exec_pages_cnt = 0;
+	for (i = 0; i < nt_pt_slabs_cnt; i++)
+		fki_chunk_free(&nt_pt_slabs[i]);
+	nt_pt_slabs_cnt = 0;
+	for (i = 0; i < nt_boot_chunks_alloc; i++)
+		fki_chunk_free(&nt_boot_chunks[i]);
+	nt_boot_chunks_alloc = 0;
+	if (nt_free_pt_stack) {
+		kvfree(nt_free_pt_stack);
+		nt_free_pt_stack = NULL;
+	}
+	nt_free_pt_sp = 0;
+	nt_pml4_va = NULL;
+	nt_pml4_pa = 0;
+	nt_dyn_meta = NULL;
+	nt_chunk_bitmap = NULL;
 }
 
 void nt_pf_trampoline_failed(unsigned long far, unsigned long esr,
@@ -892,6 +1472,42 @@ long nt_hook(unsigned long call, unsigned long a1, unsigned long a2, unsigned lo
 		return 0;
 	}
 
+	case NT_FKI_CALL_MEM_ALLOC: {
+		struct nt_fki_mem_chunk *arr = (struct nt_fki_mem_chunk *)a1;
+		unsigned long max_n = a2;
+		unsigned long got = 0;
+		if (!dyn_ram || !arr || max_n == 0)
+			return 0;
+		if (max_n > 32)
+			max_n = 32;
+		mutex_lock(&nt_dyn_lock);
+		while (got < max_n) {
+			u64 pa = 0;
+			if (nt_dyn_alloc_one_locked(false, &pa) != 0)
+				break;
+			arr[got].pa = pa;
+			arr[got].size = NT_DYN_CHUNK_BYTES;
+			got++;
+		}
+		mutex_unlock(&nt_dyn_lock);
+		if (ret_out)
+			*ret_out = got;
+		return 0;
+	}
+
+	case NT_FKI_CALL_MEM_FREE: {
+		u64 pa = (u64)a1;
+		int frc;
+		if (!dyn_ram || !pa)
+			return 0;
+		mutex_lock(&nt_dyn_lock);
+		frc = nt_dyn_free_one_locked(pa);
+		mutex_unlock(&nt_dyn_lock);
+		if (ret_out)
+			*ret_out = (frc == 0) ? 1UL : 0UL;
+		return 0;
+	}
+
 	case NT_FKI_CALL_SEND_IPI: {
 		unsigned long mask = a1;
 		int i;
@@ -1000,19 +1616,34 @@ static void list_append(u64 head_va, u64 entry_va)
 	*(u64 *)(head_va + 8) = entry_va;
 }
 
-static int add_mem_desc(struct nt_bump *b, u64 lpb, u32 type, u64 off_start, u64 off_end)
+static int add_mem_desc_pa(struct nt_bump *b, u64 lpb, u32 type, u64 pa_start, u64 bytes)
 {
 	u64 desc;
 
-	if (off_end <= off_start)
+	if (!bytes)
 		return 0;
 	desc = bump_alloc(b, MEM_DESC_SIZE, 16);
 	if (!desc)
 		return -ENOMEM;
 	*(u32 *)(desc + 0x10) = type;
-	*(u64 *)(desc + 0x18) = (nt_ram.pa + off_start) >> 12;
-	*(u64 *)(desc + 0x20) = (off_end - off_start) >> 12;
+	*(u64 *)(desc + 0x18) = pa_start >> 12;
+	*(u64 *)(desc + 0x20) = bytes >> 12;
 	list_append(lpb + 0x20, desc);
+	return 0;
+}
+
+static int add_mem_desc(struct nt_bump *b, u64 lpb, u32 type, u64 off_start, u64 off_end)
+{
+	u64 cur = off_start;
+
+	while (cur < off_end) {
+		u64 next_boundary = (cur + NT_DYN_CHUNK_BYTES) & ~(NT_DYN_CHUNK_BYTES - 1ULL);
+		u64 seg_end = next_boundary < off_end ? next_boundary : off_end;
+		int err = add_mem_desc_pa(b, lpb, type, nt_boot_pa(cur), seg_end - cur);
+		if (err)
+			return err;
+		cur = seg_end;
+	}
 	return 0;
 }
 
@@ -1178,7 +1809,13 @@ static int nt_build_loader_block(void)
 	if (!err) err = add_mem_desc(&b, lpb, hive_data ? LOADER_REGISTRY_DATA : LOADER_MEMORY_DATA,
 				     NT_HIVE_OFF, NT_PT_POOL_OFF);
 	if (!err) err = add_mem_desc(&b, lpb, LOADER_MEMORY_DATA, NT_PT_POOL_OFF, NT_FREE_RAM_OFF);
-	if (!err) err = add_mem_desc(&b, lpb, LOADER_FREE, NT_FREE_RAM_OFF, nt_ram.size);
+	if (!err) {
+		unsigned int ci;
+		for (ci = 0; ci < NT_DYN_MAX_CHUNKS && !err; ci++) {
+			if (nt_dyn_recs[ci].in_use && nt_dyn_recs[ci].init_free)
+				err = add_mem_desc_pa(&b, lpb, LOADER_FREE, nt_dyn_recs[ci].mem.pa, nt_dyn_recs[ci].mem.size);
+		}
+	}
 	if (err)
 		return err;
 
@@ -1272,7 +1909,7 @@ static int nt_run_kernel(void)
 	memset(&nt_bind_args, 0, sizeof(nt_bind_args));
 	nt_bind_args.abi_version = NT_FKI_ABI_VERSION;
 	nt_bind_args.upcall_fn = (u64)(unsigned long)nt_world_upcall;
-	nt_bind_args.boot_root_pa = nt_ram.pa + nt_pml4_off;
+	nt_bind_args.boot_root_pa = nt_pml4_pa;
 	nt_bind_args.fn_KeSetTimeIncrement =
 		pe_find_export(ntos_img.load_base, ntos_img.image_size, "KeSetTimeIncrement");
 	nt_bind_args.fn_KeUpdateSystemTime =
@@ -1297,7 +1934,7 @@ static int nt_run_kernel(void)
 		return -EIO;
 
 	nt_logs("nt: entering LiberNT amd64 KiSystemStartup(LoaderBlock)...");
-	nt_cpu_states[0].w.nt_cr3 = nt_ram.pa + nt_pml4_off;
+	nt_cpu_states[0].w.nt_cr3 = nt_pml4_pa;
 	rc = nt_world_call(ntos_img.entry_va, (unsigned long)nt_loader_block_va, 0);
 	nt_log_flush();
 	nt_logkv("nt: KiSystemStartup exited with rc", (u64)rc);
@@ -1338,7 +1975,7 @@ static int nt_ap_fn(void *arg)
 		return 0;
 	smp_rmb();
 	st->w.nt_fs_base = st->ap_req.pcr_va;
-	st->w.nt_cr3 = st->ap_req.cr3 ? st->ap_req.cr3 : (nt_ram.pa + nt_pml4_off);
+	st->w.nt_cr3 = st->ap_req.cr3 ? st->ap_req.cr3 : (nt_pml4_pa);
 	nt_logkv("nt: AP starting KiSystemStartup on NT CPU", st->nt_cpu_idx);
 	rc = nt_world_call((unsigned long)st->ap_req.rip, (unsigned long)st->ap_req.rcx, 0);
 	nt_logkv("nt: AP exited with rc", (u64)rc);

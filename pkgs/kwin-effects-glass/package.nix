@@ -42,6 +42,10 @@ stdenv.mkDerivation {
   # 4. Suppress refraction and rim borders on thin full-width docks (e.g. top menu
   #    bar where corner radius exceeds panel height) and refraction-excluded surfaces
   #    (popups, tooltips, menus, windows) so they keep clean blur without borders.
+  # 5. Backport KDE Bug 529559 (KWin 66623b13a41c): map CSD surface blur/opaque
+  #    regions from bufferGeometry (surface space, which includes GTK 4 CSD
+  #    shadows) into frameGeometry space so GTK 4 windows like Ghostty don't get
+  #    offset blur.
   postPatch = ''
     substituteInPlace src/shaders/glass.glsl \
       --replace-fail \
@@ -89,7 +93,18 @@ stdenv.mkDerivation {
         'm_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.rimGlowLocation, (!suppressRimAndRefraction && m_settings.general.rimGlow) ? 1 : 0);' \
       --replace-fail \
         'm_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.rimSpecularLocation, m_settings.general.rimSpecular ? 1 : 0);' \
-        'm_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.rimSpecularLocation, (!suppressRimAndRefraction && m_settings.general.rimSpecular) ? 1 : 0);'
+        'm_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.rimSpecularLocation, (!suppressRimAndRefraction && m_settings.general.rimSpecular) ? 1 : 0);' \
+      --replace-fail \
+        'const QPoint clientOffset = w->contentsRect().topLeft().toPoint();' \
+        'const QPoint clientOffset = w->decoration() ? w->contentsRect().topLeft().toPoint() : (w->bufferGeometry().topLeft() - w->frameGeometry().topLeft()).toPoint();' \
+      --replace-fail \
+        'region = content->translated(
+                                w->contentsRect().x(),
+                                w->contentsRect().y()) & w->contentsRect().toAlignedRect();' \
+        'const QPoint surfaceOffset = w->decoration()
+                            ? w->contentsRect().topLeft().toPoint()
+                            : (w->bufferGeometry().topLeft() - w->frameGeometry().topLeft()).toPoint();
+                        region = content->translated(surfaceOffset.x(), surfaceOffset.y()) & w->contentsRect().toAlignedRect();'
   '';
 
   meta = {
