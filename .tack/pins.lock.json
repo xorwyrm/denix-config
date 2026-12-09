@@ -52,9 +52,9 @@
     "type": "github",
     "owner": "catppuccin",
     "repo": "nix",
-    "rev": "03f1745409304d845eb408645d815c5469ad9939",
-    "narHash": "sha256-nsdqvA9bfTGSHRV2ixXHzflDCsug/g5JobtidNYRNg4=",
-    "lastModified": 1796392436,
+    "rev": "7a08da8dcaba5ac932ac3365a5dec0be3c594b70",
+    "narHash": "sha256-wGhwTKDAGrrQGbSApViwkp7FnvUweOaAm3gepWjGTUI=",
+    "lastModified": 1796716074,
     "public": true
   },
   "cua": {
@@ -158,9 +158,9 @@
     "type": "github",
     "owner": "nix-community",
     "repo": "home-manager",
-    "rev": "b477e688fdb29844e805cc87dd2417875fbdb853",
-    "narHash": "sha256-oTnQZxyHhr3Gi29Qv6jkeM8pAI1H3qezzf3M7te2+pQ=",
-    "lastModified": 1796619730,
+    "rev": "8eb1f6c4d3ab977a0d154dd4f057cdebefaacc1e",
+    "narHash": "sha256-CtXp+8J+20o1ujJIWB8DDrRlKYeEKhdS8BHajrOI93E=",
+    "lastModified": 1796710576,
     "public": true
   },
   "hyprglass": {
@@ -180,9 +180,9 @@
     "type": "github",
     "owner": "hyprwm",
     "repo": "Hyprland",
-    "rev": "361cb009d331c0a17f9138e0c52c0ad2c7c92592",
-    "narHash": "sha256-5gjtf5rB1tnYDH0p0pJQnPEgbHAwya/JOx7/lzRmtHk=",
-    "lastModified": 1796670606,
+    "rev": "d3e41f9aff00790bed527929b1f6494374e0a67f",
+    "narHash": "sha256-fKEwztzz7yW5pp+ctubdZFzA6ISyKUnlx8skxfis/RQ=",
+    "lastModified": 1796749958,
     "public": true
   },
   "impermanence": {
@@ -211,12 +211,12 @@
     "type": "github",
     "owner": "jellyfin",
     "repo": "jellyfin-web",
-    "rev": "e249c5fc2ce91263325278e9e469e8ca6ec04269",
-    "narHash": "sha256-GtWR3ueKnga/5pQQuQ69DzIKhMVEX6HDnJyjwEnMi3M=",
-    "lastModified": 1796649053,
+    "rev": "4d544d23d390b5eb58bcd7c28bed0c82b2deda18",
+    "narHash": "sha256-gLQ1XjRVVxFFxH1hmudgPtu7kZsTjmDvin4i+ZtbMM4=",
+    "lastModified": 1796782253,
     "archive": {
-      "hash": "sha256-dLT15cynVNFwG1h+vyKF4okhOGiL0AwR4dwg02XVjjY=",
-      "outHash": "sha256-sWsObw+OMCOHEg31OyAY69IBPd56i+G1E8ipaq3wdCM="
+      "hash": "sha256-lZlc60IE7/3bMkjcb2pH9tZM6a9jvN0SZ1BabeCxrjU=",
+      "outHash": "sha256-rWeep3cc8B6ESa3RjLhEG730m5UqaV8vh0rKuPuv9LA="
     },
     "public": true
   },
@@ -356,18 +356,18 @@
     "type": "github",
     "owner": "omarcresp",
     "repo": "t3code-flake",
-    "rev": "133762ae1196cc51dd4a00ac1cb66fdc0f1d2acd",
-    "narHash": "sha256-G0Wi92YIk+M1H0ZOsdfOvvn1wj3GQzRQQ1fq+IVT9J0=",
-    "lastModified": 1796685218,
+    "rev": "d31a01c3b80b4dc8a6364ba1e9ceadd8e87170a7",
+    "narHash": "sha256-jwuOXAMVqrJMuI5T4q9AFm1Vg2Jrlh1qxKZXVamGG68=",
+    "lastModified": 1796718745,
     "public": true
   },
   "tangled": {
     "type": "git",
     "url": "https://tangled.org/did:plc:j5hmlfdrwkvtxm7cjmu7j2is",
     "ref": "HEAD",
-    "rev": "e6964f60690bc88fff28f001408203e18fac312f",
-    "narHash": "sha256-sXn5mXYJZQQI+z0fwyRb1pQDyM859uXZimZmXzaJFPQ=",
-    "lastModified": 1796686248
+    "rev": "e3e832b36385dcd1922f59a2ebeefcc5a4fa7d41",
+    "narHash": "sha256-Tt94orcTl3Czt4/5v/L28xiQ05DyFcFn93zCL4bxhQ0=",
+    "lastModified": 1796765611
   },
   "treefmt-nix": {
     "type": "github",
