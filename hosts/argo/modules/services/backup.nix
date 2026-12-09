@@ -152,7 +152,25 @@ in
             fi
           }
 
-          # Mail: stop Stalwart for the copy (a few seconds; senders retry).
+          # Mail (Sift native stack): consistent live SQLite snapshots + blobs/config/DKIM/key.
+          if [[ -d /var/lib/sift ]]; then
+            "$install" -d -m 0700 "$stage/sift" "$stage/sift/mta_queue"
+            if [[ -f /var/lib/sift/sift.db ]]; then
+              "$sqlite3" -cmd '.timeout 30000' /var/lib/sift/sift.db ".backup '$stage/sift/sift.db'"
+            fi
+            if [[ -f /var/lib/sift/mta_queue/mta_queue.db ]]; then
+              "$sqlite3" -cmd '.timeout 30000' /var/lib/sift/mta_queue/mta_queue.db ".backup '$stage/sift/mta_queue/mta_queue.db'"
+            fi
+            sync_state /var/lib/sift/blobs "$stage/sift/blobs"
+            sync_state /var/lib/sift/config "$stage/sift/config"
+            sync_state /var/lib/sift/dkim "$stage/sift/dkim"
+            sync_state /var/lib/sift/mta_queue/blobs "$stage/sift/mta_queue/blobs"
+            if [[ -f /var/lib/sift/server_key.bin ]]; then
+              "$install" -m 0600 /var/lib/sift/server_key.bin "$stage/sift/server_key.bin"
+            fi
+          fi
+
+          # Legacy Stalwart store (only stopped if active; stays backed up while retained for rollback).
           restart_stalwart=0
           if "$systemctl" is-active --quiet stalwart.service; then
             "$systemctl" stop stalwart.service
