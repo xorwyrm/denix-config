@@ -101,8 +101,13 @@ const launcherProtocolOf = async (file) => {
   const marker = Buffer.from("SERVICE_LAUNCHER_PROTOCOL = ");
   const at = bytes.indexOf(marker);
   const digits = at === -1 ? null : /^\d+/.exec(bytes.subarray(at + marker.length, at + marker.length + 4).toString("latin1"));
-  if (digits === null) throw new Error(`Could not read the launcher protocol of ${file}`);
-  return Number(digits[0]);
+  if (digits !== null) return Number(digits[0]);
+  // Minified builds inline the constant. The newest protocol a build supports is the last
+  // number in its `isSupportedLauncherProtocol=e=>e===3||e===4` check.
+  const check = /isSupportedLauncherProtocol=\w+=>\w+===\d+(?:\|\|\w+===\d+)*/.exec(bytes.toString("latin1"));
+  const protocols = check === null ? [] : [...check[0].matchAll(/===(\d+)/g)].map((match) => Number(match[1]));
+  if (protocols.length === 0) throw new Error(`Could not read the launcher protocol of ${file}`);
+  return Math.max(...protocols);
 };
 const targetProtocol = await launcherProtocolOf(executable);
 
