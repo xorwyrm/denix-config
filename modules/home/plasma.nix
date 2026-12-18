@@ -5,7 +5,11 @@
   pkgs,
   ...
 }: let
-  ziplineScreenshot = pkgs.writeShellScriptBin "zipline-screenshot" ''
+  frozenSlurp = pkgs.slurp.overrideAttrs (old: {
+    patches = (old.patches or []) ++ [./slurp-backdrop.patch];
+  });
+
+  ziplineScreenshot = pkgs.writeShellScript "zipline-screenshot" ''
     set -euo pipefail
     TMPFILE=$(mktemp --suffix=.png)
     FULLFILE=""
@@ -27,9 +31,13 @@
       region)
         FULLFILE=$(mktemp --suffix=.png)
         ${lib.getExe pkgs.kdePackages.spectacle} -i -b -n -f -o "$FULLFILE" >/dev/null 2>&1 || notify_error "Failed to capture screen"
-        if ! GEOM=$(${lib.getExe pkgs.slurp} -b 11111b66 -c a6e3a1ff -w 2 -f '%x %y %w %h'); then
-          exit 0
-        fi
+        GEOM=$(SLURP_BACKDROP="$FULLFILE" ${lib.getExe frozenSlurp} -b 11111b66 -c a6e3a1ff -w 2 -f '%x %y %w %h') || {
+          status=$?
+          if [ "$status" -eq 1 ]; then
+            exit 0 # Slurp returns 1 on cancel.
+          fi
+          notify_error "Failed to display screenshot selector"
+        }
         read -r x y w h <<<"$GEOM"
         if [ -z "$w" ] || [ -z "$h" ] || [ "$w" -le 0 ] || [ "$h" -le 0 ]; then
           exit 0
@@ -87,6 +95,42 @@
   # Work around Discord Phoenix's Linux overlay omitting set_exclusive_zone(-1)
   # on its zwlr_layer_shell_v1 surface, which causes KWin to clamp the overlay
   # below Always-Visible Plasma panels instead of using full output geometry.
+  # Work around a deferred-destruction race in NVIDIA 620.73.04 libnvidia-glcore.so
+  # between pw-capture and video-encode when using the nvidia-vulkan backend.
+  # Discord Phoenix 2.0 release builds ignore LIBDISCORD_VIDEO_DENY_ENCODERS, so
+  # intercept video-codec-probe via LD_PRELOAD and report nvidia-vulkan unavailable
+  # so Discord falls back to nvidia-cuda (NVENC CUDA).
+  discordVideoProbeWrapper = pkgs.writeShellScript "discord-video-codec-probe-wrapper" ''
+    real_probe="$1"
+    shift
+    unavailable='{"schema":"video-codec-probe/v1","path":"nvidia-vulkan","outcome":{"kind":"unavailable","reason":"disabled by nvidia-vulkan workaround"}}'
+    if [ "''${1:-}" = "nvidia-vulkan" ]; then
+      printf '%s\n' "$unavailable"
+      exit 0
+    fi
+    if [ "''${1:-}" = "--paths" ] && [ -n "''${2:-}" ]; then
+      IFS=',' read -r -a paths <<< "$2"
+      kept=()
+      denied=0
+      for p in "''${paths[@]}"; do
+        if [ "$p" = "nvidia-vulkan" ]; then
+          denied=1
+        else
+          kept+=("$p")
+        fi
+      done
+      if [ "$denied" = "1" ]; then
+        printf '%s\n' "$unavailable"
+      fi
+      if [ "''${#kept[@]}" -gt 0 ]; then
+        joined="$(IFS=','; printf '%s' "''${kept[*]}")"
+        exec "$real_probe" --paths "$joined" "''${@:3}"
+      fi
+      exit 0
+    fi
+    exec "$real_probe" "$@"
+  '';
+
   discordOverlayFix =
     pkgs.runCommand "discord-overlay-fix" {
       nativeBuildInputs = [pkgs.gcc];
@@ -94,6 +138,7 @@
     } ''
       mkdir -p "$out/lib"
       cc -shared -fPIC -O2 -pthread -Wall -Wextra -Werror \
+        -DDISCORD_VIDEO_PROBE_WRAPPER=\"${discordVideoProbeWrapper}\" \
         -I${pkgs.wayland.dev}/include \
         ${./discord-overlay-fix.c} \
         -ldl -o "$out/lib/libdiscord-overlay-fix.so"
@@ -498,7 +543,6 @@ in
     home.ifEnabled = {
       home.packages = [
         pkgs.linux-wallpaperengine
-        ziplineScreenshot
       ];
 
       systemd.user.services.anispaper = {
@@ -570,9 +614,23 @@ in
         Install.WantedBy = ["plasma-workspace.target"];
       };
 
+      home.file.".local/bin/zipline-screenshot".source = ziplineScreenshot;
       home.file.".local/bin/sunbird".source = sunbirdWrapped;
 
+      xdg.configFile."plasma-workspace/env/navis-control-glass.sh" = {
+        source = pkgs.callPackage ../../pkgs/kwin-effects-glass/session.nix {
+          inherit (pkgs.kdePackages) kwin;
+          glass = pkgs.local.kwin-effects-glass;
+        };
+        force = true;
+      };
+
       xdg.dataFile = {
+        "plasma/plasmoids/org.navis.controls" = {
+          source = pkgs.kdePackages.callPackage ../../pkgs/navis-control-center/package.nix {};
+          force = true;
+        };
+
         "wallpaper-engine/libraryfolders.vdf".text = ''
           "libraryfolders"
           {

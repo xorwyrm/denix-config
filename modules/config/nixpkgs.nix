@@ -18,6 +18,34 @@
         };
       });
   in {
+    entire = let
+      # Entire 0.14.1 requires Go 1.27.5 until nixpkgs catches up.
+      go = prev.buildPackages.go_1_27;
+      compiler =
+        if prev.lib.versionAtLeast go.version "1.27.5"
+        then go
+        else
+          go.overrideAttrs (_: {
+            version = "1.27.5";
+            src = prev.fetchurl {
+              url = "https://go.dev/dl/go1.27.5.src.tar.gz";
+              hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
+            };
+          });
+      package = prev.entire.override {
+        buildGo127Module = prev.buildGo127Module.override {go = compiler;};
+      };
+      pin = (builtins.fromJSON (builtins.readFile ../../.tack/pins.lock.json)).entire-src;
+    in
+      package.overrideAttrs (_: {
+        inherit (pin) version;
+        src = {
+          outPath = inputs.entire-src;
+          inherit (pin) rev tag;
+        };
+        vendorHash = "sha256-3ZK6+QVRwDMqW+0a9YFsxbNDYay3zRJ7o7hXE9MjYgs=";
+      });
+
     # Post-quantum WireGuard handshakes (Noise IKhfs + ML-KEM-768) landed in
     # 1.106; pin ahead of nixos-unstable and drop once nixpkgs catches up.
     tailscale = prev.tailscale.overrideAttrs (finalAttrs: _: {

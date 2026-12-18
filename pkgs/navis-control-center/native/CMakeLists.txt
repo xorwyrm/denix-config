@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.22)
+project(naviscontrols LANGUAGES CXX)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_CXX_STANDARD 20)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui DBus Quick Qml Widgets)
+find_package(PlasmaQuick REQUIRED)
+find_package(KF6Config REQUIRED)
+find_package(KF6GlobalAccel REQUIRED)
+find_package(KF6WindowSystem REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(Wayland REQUIRED IMPORTED_TARGET wayland-client)
+add_library(naviscontrols MODULE surface.cpp barmenustyle.cpp barmenustyle.h
+    notificationstacks.cpp notificationstacks.h)
+target_include_directories(naviscontrols PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(naviscontrols PRIVATE Qt6::Quick Qt6::Qml Qt6::DBus Qt6::Widgets
+    Plasma::PlasmaQuick KF6::ConfigGui KF6::GlobalAccel KF6::WindowSystem PkgConfig::Wayland)
+install(TARGETS naviscontrols DESTINATION lib/Native)
+install(FILES qmldir thumb.frag.qsb DESTINATION lib/Native)

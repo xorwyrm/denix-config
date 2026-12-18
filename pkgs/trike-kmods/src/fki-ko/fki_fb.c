@@ -6,7 +6,16 @@
 #include "fki.h"
 #include "fki_internal.h"
 #include "../seamless/fki_seamless.h"
+#include "fki_surface.h"
+#include <linux/dma-buf.h>
+#include <linux/mutex.h>
+#include <linux/cred.h>
+#include <linux/dma-mapping.h>
 #include <linux/fs.h>
+#include <linux/kref.h>
+#include <linux/module.h>
+#include <linux/scatterlist.h>
+#include <linux/version.h>
 #include <linux/io.h>
 #include <linux/miscdevice.h>
 #include <linux/pci.h>
@@ -421,7 +430,18 @@ EXPORT_SYMBOL(fki_ivshmem_slice);
 
 /* ---- Zero-copy per-window surface pool (/dev/fki-<dom>-winsurf, Milestone 9) ---- */
 
+/* Only the user launching this Trike session may import application
+ * memory, even on systems with permissive legacy winsurf device rules. */
+static unsigned int surface_uid = ~0U;
+module_param(surface_uid, uint, 0400);
+
 struct fki_winsurf_dev {
+	struct mutex surface_gate;
+	struct fki_surface_lease *leases;
+	fki_surface_validate_fn validate;
+	void *dynamic_lock;
+	struct kref ref;
+	bool retired;
 	struct miscdevice misc;
 	char devname[32];
 	struct fki_winsurf_info info;
@@ -431,10 +451,294 @@ struct fki_winsurf_dev {
 	bool is_ivshmem;
 };
 
+/* An open surface device (including a VMA) can outlive the XNU domain. */
+static void fki_winsurf_free(struct kref *ref)
+{
+	struct fki_winsurf_dev *ws = container_of(ref, struct fki_winsurf_dev, ref);
+
+	if (ws->leases)
+		free_pages_exact(ws->leases, FKI_LEASE_SLOTS * sizeof(*ws->leases));
+	if (!ws->is_ivshmem)
+		vfree(ws->va);
+	kfree(ws);
+}
+
+static int fki_winsurf_open(struct inode *inode, struct file *file)
+{
+	struct fki_winsurf_dev *ws = container_of(file->private_data, struct fki_winsurf_dev, misc);
+
+	kref_get(&ws->ref);
+	return 0;
+}
+
+static int fki_winsurf_close(struct inode *inode, struct file *file)
+{
+	struct fki_winsurf_dev *ws = container_of(file->private_data, struct fki_winsurf_dev, misc);
+
+	kref_put(&ws->ref, fki_winsurf_free);
+	return 0;
+}
+
+fki_u64 fki_dom_surface_table(struct fki_domain *dom, fki_surface_validate_fn validate, void *lock)
+{
+	struct fki_winsurf_dev *ws = dom ? dom->winsurf : NULL;
+	fki_u64 pa = 0;
+
+	if (!ws || !ws->is_ivshmem || surface_uid == ~0U || !validate || !lock)
+		return 0;
+	mutex_lock(&ws->surface_gate);
+	if (!ws->retired && !ws->leases) {
+		ws->leases = alloc_pages_exact(FKI_LEASE_SLOTS * sizeof(*ws->leases),
+					       GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY);
+		if (ws->leases) {
+			ws->validate = validate;
+			ws->dynamic_lock = lock;
+			pa = virt_to_phys(ws->leases);
+		}
+	}
+	mutex_unlock(&ws->surface_gate);
+	return pa;
+}
+EXPORT_SYMBOL(fki_dom_surface_table);
+
+struct fki_export_range {
+	__u64 offset, length;
+};
+#define FKI_WINSURF_EXPORT _IOW(FKI_FB_IOC_MAGIC, 3, struct fki_export_range)
+
+#ifdef CONFIG_DMA_SHARED_BUFFER
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+MODULE_IMPORT_NS("DMA_BUF");
+#else
+MODULE_IMPORT_NS(DMA_BUF);
+#endif
+
+struct fki_source {
+	struct fki_winsurf_dev *ws;
+	struct fki_surface_lease *lease;
+	unsigned int count;
+	struct page *pages[];
+};
+
+static const struct dma_buf_ops fki_source_ops;
+
+/* The producer writes from XNU, outside Linux's CPU access callbacks. Only
+ * coherent, direct mappings can therefore be reused across presentations. */
+static struct sg_table *fki_surface_map(struct dma_buf_attachment *att,
+					enum dma_data_direction dir)
+{
+	struct page *first = att->dmabuf->priv;
+	struct fki_source *source = att->dmabuf->ops == &fki_source_ops ? att->dmabuf->priv : NULL;
+	unsigned int npages = att->dmabuf->size >> PAGE_SHIFT;
+	struct sg_table *table;
+	struct scatterlist *sg;
+	unsigned int i;
+	int err;
+
+	table = kmalloc(sizeof(*table), GFP_KERNEL);
+	if (!table)
+		return ERR_PTR(-ENOMEM);
+	err = sg_alloc_table(table, npages, GFP_KERNEL);
+	if (err)
+		goto free_table;
+	for_each_sgtable_sg(table, sg, i)
+		sg_set_page(sg, source ? source->pages[i] : nth_page(first, i), PAGE_SIZE, 0);
+
+	err = dma_map_sgtable(att->dev, table, dir, 0);
+	if (err)
+		goto free_sg;
+	for_each_sgtable_dma_sg(table, sg, i) {
+		if (dma_need_sync(att->dev, sg_dma_address(sg))) {
+			dma_unmap_sgtable(att->dev, table, dir, DMA_ATTR_SKIP_CPU_SYNC);
+			err = -EOPNOTSUPP;
+			goto free_sg;
+		}
+	}
+	return table;
+
+free_sg:
+	sg_free_table(table);
+free_table:
+	kfree(table);
+	return ERR_PTR(err);
+}
+
+static void fki_surface_unmap(struct dma_buf_attachment *att, struct sg_table *table,
+			      enum dma_data_direction dir)
+{
+	dma_unmap_sgtable(att->dev, table, dir, 0);
+	sg_free_table(table);
+	kfree(table);
+}
+
+static int fki_surface_mmap(struct dma_buf *buf, struct vm_area_struct *vma)
+{
+	struct page *first = buf->priv;
+
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	/* dma-buf core checks the offset and size against the exported range. */
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return remap_pfn_range(vma, vma->vm_start, page_to_pfn(first) + vma->vm_pgoff,
+			       vma->vm_end - vma->vm_start, vma->vm_page_prot);
+}
+
+static void fki_surface_release(struct dma_buf *buf)
+{
+	/* priv points into the native pool. The dma-buf core holds THIS_MODULE
+	 * until after release, so fki_ivshmem_exit cannot free those pages. */
+}
+
+static const struct dma_buf_ops fki_surface_ops = {
+	.map_dma_buf = fki_surface_map,
+	.unmap_dma_buf = fki_surface_unmap,
+	.mmap = fki_surface_mmap,
+	.release = fki_surface_release,
+};
+
+static void fki_source_release(struct dma_buf *buf)
+{
+	struct fki_source *src = buf->priv;
+	unsigned int i;
+
+	for (i = 0; i < src->count; ++i)
+		put_page(src->pages[i]);
+	/* XnuHost may now unwire the source. No callbacks into an unloaded
+	 * xnu.ko, even if an importer outlives the whole session. */
+	smp_store_release(&src->lease->token, 0);
+	kref_put(&src->ws->ref, fki_winsurf_free);
+	kvfree(src);
+}
+
+/* Source buffers are for the GPU only. No mmap of arbitrary XNU pages. */
+static const struct dma_buf_ops fki_source_ops = {
+	.map_dma_buf = fki_surface_map,
+	.unmap_dma_buf = fki_surface_unmap,
+	.release = fki_source_release,
+};
+
+static long fki_surface_import(struct fki_winsurf_dev *ws, unsigned long arg)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(info);
+	struct fki_surface_request req;
+	struct fki_surface_lease *lease;
+	struct fki_source *src;
+	struct dma_buf *buf;
+	unsigned int i;
+	int ret = -ESTALE;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	if (req.slot >= FKI_LEASE_SLOTS || !req.sequence || req.sequence >> 62 ||
+	    !req.pages || req.pages > FKI_LEASE_PAGES)
+		return -EINVAL;
+	src = kvzalloc(struct_size(src, pages, req.pages), GFP_KERNEL);
+	if (!src)
+		return -ENOMEM;
+	mutex_lock(&ws->surface_gate);
+	if (!ws->validate || ws->retired)
+		goto out;
+	lease = &ws->leases[req.slot];
+	if (cmpxchg(&lease->token, FKI_OFFER(req.sequence), FKI_READING(req.sequence)) !=
+	    FKI_OFFER(req.sequence))
+		goto out;
+	fki_mutex_lock(ws->dynamic_lock);
+	ret = lease->count == req.pages ? ws->validate(lease->pfns, req.pages) : -EMSGSIZE;
+	if (ret) {
+		fki_mutex_unlock(ws->dynamic_lock);
+		smp_store_release(&lease->token, 0);
+		goto out;
+	}
+	for (i = 0; i < req.pages; ++i) {
+		src->pages[i] = pfn_to_page(lease->pfns[i]);
+		get_page(src->pages[i]);
+	}
+	fki_mutex_unlock(ws->dynamic_lock);
+	src->count = req.pages;
+	src->ws = ws;
+	src->lease = lease;
+	kref_get(&ws->ref);
+	mutex_unlock(&ws->surface_gate);
+	info.ops = &fki_source_ops;
+	info.priv = src;
+	info.size = (size_t)req.pages << PAGE_SHIFT;
+	info.flags = O_RDONLY;
+	buf = dma_buf_export(&info);
+	if (IS_ERR(buf)) {
+		for (i = 0; i < src->count; ++i)
+			put_page(src->pages[i]);
+		smp_store_release(&lease->token, 0);
+		kref_put(&ws->ref, fki_winsurf_free);
+		kvfree(src);
+		return PTR_ERR(buf);
+	}
+	ret = dma_buf_fd(buf, O_CLOEXEC);
+	if (ret < 0)
+		dma_buf_put(buf);
+	return ret;
+out:
+	mutex_unlock(&ws->surface_gate);
+	kvfree(src);
+	return ret;
+}
+
+static long fki_winsurf_export(struct fki_winsurf_dev *ws, void __user *arg)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(info);
+	struct fki_export_range range;
+	struct dma_buf *buf;
+	struct page *first;
+	int fd;
+
+	if (!fki_ivsh_from_cma || !ws->is_ivshmem ||
+	    ws->pa != fki_ivsh_pa + FKI_IVSHMEM_XNU_WS_OFF ||
+	    ws->info.size > FKI_WINSURF_POOL_BYTES)
+		return -EOPNOTSUPP;
+	if (copy_from_user(&range, arg, sizeof(range)))
+		return -EFAULT;
+	if (!range.length || !PAGE_ALIGNED(range.offset) || !PAGE_ALIGNED(range.length) ||
+	    range.offset >= ws->info.size || range.length > ws->info.size - range.offset)
+		return -EINVAL;
+
+	first = pfn_to_page(ws->pfn + (range.offset >> PAGE_SHIFT));
+	/* The optional reserved device-memory carve-out is not normal RAM. */
+	if (is_zone_device_page(first))
+		return -EOPNOTSUPP;
+	info.ops = &fki_surface_ops;
+	info.size = range.length;
+	info.flags = O_RDWR;
+	info.priv = first;
+	buf = dma_buf_export(&info);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	fd = dma_buf_fd(buf, O_CLOEXEC);
+	if (fd < 0)
+		dma_buf_put(buf);
+	return fd;
+}
+#endif
+
 static long fki_winsurf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct fki_winsurf_dev *ws = container_of(file->private_data, struct fki_winsurf_dev, misc);
 
+	if (READ_ONCE(ws->retired))
+		return -ENODEV;
+#ifdef CONFIG_DMA_SHARED_BUFFER
+	if (cmd == FKI_SURFACE_AVAILABLE || cmd == FKI_SURFACE_IMPORT) {
+		if (!(file->f_mode & FMODE_WRITE) || surface_uid == ~0U ||
+		    !uid_eq(current_euid(), make_kuid(&init_user_ns, surface_uid)))
+			return -EACCES;
+		if (!READ_ONCE(ws->leases))
+			return -EOPNOTSUPP;
+		return cmd == FKI_SURFACE_AVAILABLE ? 0 : fki_surface_import(ws, arg);
+	}
+	if (cmd == FKI_WINSURF_EXPORT) {
+		if ((file->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE))
+			return -EACCES;
+		return fki_winsurf_export(ws, (void __user *)arg);
+	}
+#endif
 	if (cmd == FKI_WINSURF_GET_INFO) {
 		if (copy_to_user((void __user *)arg, &ws->info, sizeof(ws->info)))
 			return -EFAULT;
@@ -449,7 +753,10 @@ static int fki_winsurf_mmap(struct file *file, struct vm_area_struct *vma)
 	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
 	unsigned long len = vma->vm_end - vma->vm_start;
 
-	if (!ws->va || off >= ws->info.size || len > ws->info.size - off)
+	if (READ_ONCE(ws->retired))
+		return -ENODEV;
+	if (!ws->va || vma->vm_pgoff >= (ws->info.size >> PAGE_SHIFT) ||
+	    len > ws->info.size - off)
 		return -EINVAL;
 
 	if (ws->is_ivshmem) {
@@ -462,6 +769,8 @@ static int fki_winsurf_mmap(struct file *file, struct vm_area_struct *vma)
 
 static const struct file_operations fki_winsurf_fops = {
 	.owner          = THIS_MODULE,
+	.open           = fki_winsurf_open,
+	.release        = fki_winsurf_close,
 	.unlocked_ioctl = fki_winsurf_ioctl,
 	.mmap           = fki_winsurf_mmap,
 };
@@ -508,11 +817,11 @@ int fki_dom_winsurf_register(struct fki_domain *dom, const char *devname, unsign
 	ws->misc.fops = &fki_winsurf_fops;
 	ws->misc.mode = 0666;
 
+	mutex_init(&ws->surface_gate);
+	kref_init(&ws->ref);
 	err = misc_register(&ws->misc);
 	if (err) {
-		if (!ws->is_ivshmem)
-			vfree(ws->va);
-		kfree(ws);
+		kref_put(&ws->ref, fki_winsurf_free);
 		return err;
 	}
 	dom->winsurf = ws;
@@ -532,10 +841,12 @@ void fki_dom_winsurf_unregister(struct fki_domain *dom)
 		return;
 	ws = dom->winsurf;
 	dom->winsurf = NULL;
+	mutex_lock(&ws->surface_gate);
+	WRITE_ONCE(ws->retired, true);
+	ws->validate = NULL;
+	mutex_unlock(&ws->surface_gate);
 	misc_deregister(&ws->misc);
-	if (ws->va && !ws->is_ivshmem)
-		vfree(ws->va);
-	kfree(ws);
+	kref_put(&ws->ref, fki_winsurf_free);
 }
 EXPORT_SYMBOL(fki_dom_winsurf_unregister);
 
@@ -552,3 +863,14 @@ void *fki_dom_winsurf_va(struct fki_domain *dom, unsigned long *out_bytes)
 	return dom->winsurf->va;
 }
 EXPORT_SYMBOL(fki_dom_winsurf_va);
+
+/* Physical base of a domain's surface pool, or 0 when it is not physically contiguous. */
+fki_u64 fki_dom_winsurf_pa(struct fki_domain *dom)
+{
+	if (!dom)
+		dom = fki_domain_default();
+	if (!dom || !dom->winsurf || !dom->winsurf->is_ivshmem)
+		return 0;
+	return dom->winsurf->pa;
+}
+EXPORT_SYMBOL(fki_dom_winsurf_pa);

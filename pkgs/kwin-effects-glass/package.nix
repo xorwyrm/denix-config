@@ -19,6 +19,8 @@ stdenv.mkDerivation {
     hash = "sha256-z0h8Sy0zkNivQlIS6pR+afFr+RwNlQeJ4wUtTIff4BA=";
   };
 
+  patches = [./control-surfaces.patch];
+
   nativeBuildInputs = [
     cmake
     extra-cmake-modules
@@ -47,6 +49,13 @@ stdenv.mkDerivation {
   #    shadows) into frameGeometry space so GTK 4 windows like Ghostty don't get
   #    offset blur.
   postPatch = ''
+    cp ${../navis-control-center/native/menuglass.h} src/menuglass.h
+
+    # Qt can retain the previously loaded effect's resources after a reload.
+    # Keep the per-surface shaders with the plugin that supplies their uniforms.
+    substituteInPlace src/blur.cpp src/blur.qrc \
+      --replace-fail /effects/glass/ /effects/glass-${builtins.substring 0 12 (builtins.hashFile "sha256" ./control-surfaces.patch)}/
+
     substituteInPlace src/shaders/glass.glsl \
       --replace-fail \
         'return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;' \
@@ -77,7 +86,13 @@ stdenv.mkDerivation {
         'vec3 glassHighlight = clamp(outline * 1.15 + tint * 0.55, 0.0, 1.0);
         outline = mix(outline, glassHighlight, clamp(glowMask, 0.0, 1.0));'
 
+    # A running KWin may predate the Home Manager plugin path. Game Boost
+    # unloads effects and restores them by name, so keep this package's
+    # plugin directory in KWin's search path after a successful live load.
     substituteInPlace src/blur.cpp \
+      --replace-fail '    m_valid = true;' \
+        "    m_valid = true;
+    QCoreApplication::addLibraryPath(QStringLiteral(\"$out/lib/qt-6/plugins\"));" \
       --replace-fail \
         'const QRectF transformedRect = QRectF{' \
         'const QRectF transformedRect = w->isDock() ? QRectF(backgroundRect) : QRectF{' \

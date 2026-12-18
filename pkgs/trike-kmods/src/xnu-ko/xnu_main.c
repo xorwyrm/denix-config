@@ -14,6 +14,7 @@
 #include "xnu_dyn_abi.h"
 
 #define XNU_HIGH_BASE    0xffffff8000000000ULL
+#define XNU_HOST_TEXT_BASE 0xffffffff80000000ULL /* Linux __START_KERNEL_map */
 #define XNU_PHYSMAP_SLOT 500
 #define XNU_MAX_GB       8
 #define X86_PTE_P        (1ULL << 0)
@@ -101,158 +102,16 @@ static int xnu_chan0_open;
 static int xnu_chan1_open;
 static char xnu_mux_buf[24576];
 static unsigned int xnu_mux_len;
-static int xnu_mux_active;	/* 0=idle, 1=@FKI1: text line, 2=@FKIS: ascii hdr, 3=@FKIS: base64 payload */
+static int xnu_mux_active;	/* 0=idle, 1=@FKI1: text line */
 static void *xnu_winsurf_va;
 static unsigned long xnu_winsurf_bytes;
-static char xnu_surf_hdr_buf[48];
-static unsigned int xnu_surf_hdr_len;
-static unsigned int xnu_surf_hdr_spaces;
-static unsigned int xnu_surf_off;
-static unsigned int xnu_surf_flags;
-static unsigned char xnu_surf_rle_buf[8];
-static unsigned int xnu_surf_rle_len;
-static int xnu_surf_b64_vals[4];
-static unsigned int xnu_surf_b64_len;
-
-static inline int xnu_b64_val(unsigned char c)
-{
-	if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
-	if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
-	if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
-	if (c == '+') return 62;
-	if (c == '/') return 63;
-	if (c == '=') return -2;
-	return -1;
-}
-
-static void xnu_surf_emit_bytes(const unsigned char *p, unsigned long n)
-{
-	if (!xnu_winsurf_va || !xnu_winsurf_bytes)
-		return;
-	if (xnu_surf_flags == 0 /* RAW */) {
-		if ((unsigned long)xnu_surf_off < xnu_winsurf_bytes) {
-			unsigned long cp = n;
-			unsigned long avail = xnu_winsurf_bytes - (unsigned long)xnu_surf_off;
-			if (cp > avail) cp = avail;
-			x_memcpy((unsigned char *)xnu_winsurf_va + xnu_surf_off, p, cp);
-		}
-		xnu_surf_off += (unsigned int)n;
-		return;
-	}
-	/* FKI_XNU_SURF_RLE32: pairs of little-endian (u32 count, u32 bgra_pixel) */
-	while (n > 0) {
-		xnu_surf_rle_buf[xnu_surf_rle_len++] = *p++;
-		n--;
-		if (xnu_surf_rle_len == 8) {
-			unsigned int cnt = (unsigned int)xnu_surf_rle_buf[0] |
-					   ((unsigned int)xnu_surf_rle_buf[1] << 8) |
-					   ((unsigned int)xnu_surf_rle_buf[2] << 16) |
-					   ((unsigned int)xnu_surf_rle_buf[3] << 24);
-			unsigned int pix = (unsigned int)xnu_surf_rle_buf[4] |
-					   ((unsigned int)xnu_surf_rle_buf[5] << 8) |
-					   ((unsigned int)xnu_surf_rle_buf[6] << 16) |
-					   ((unsigned int)xnu_surf_rle_buf[7] << 24);
-			unsigned int k;
-			xnu_surf_rle_len = 0;
-			if ((unsigned long)xnu_surf_off + (unsigned long)cnt * 4UL <= xnu_winsurf_bytes) {
-				unsigned int *dst = (unsigned int *)((unsigned char *)xnu_winsurf_va + xnu_surf_off);
-				for (k = 0; k < cnt; k++)
-					dst[k] = pix;
-			}
-			xnu_surf_off += cnt * 4U;
-		}
-	}
-}
-
-static void xnu_surf_parse_hdr(void)
-{
-	unsigned int idx = 0, off = 0, flg = 0;
-	while (idx < xnu_surf_hdr_len && xnu_surf_hdr_buf[idx] != ' ') {
-		char c = xnu_surf_hdr_buf[idx++];
-		unsigned int d = 0;
-		if (c >= '0' && c <= '9') d = (unsigned int)(c - '0');
-		else if (c >= 'a' && c <= 'f') d = (unsigned int)(c - 'a' + 10);
-		else if (c >= 'A' && c <= 'F') d = (unsigned int)(c - 'A' + 10);
-		off = (off << 4) | d;
-	}
-	if (idx < xnu_surf_hdr_len && xnu_surf_hdr_buf[idx] == ' ')
-		idx++;
-	while (idx < xnu_surf_hdr_len && xnu_surf_hdr_buf[idx] != ' ') {
-		char c = xnu_surf_hdr_buf[idx++];
-		if (c >= '0' && c <= '9')
-			flg = flg * 10U + (unsigned int)(c - '0');
-	}
-	xnu_surf_off = off;
-	xnu_surf_flags = flg;
-	xnu_surf_rle_len = 0;
-	xnu_surf_b64_len = 0;
-}
 
 static void xnu_console_write_mux(const char *s, unsigned long len)
 {
 	static const char pfx1[6] = "@FKI1:";
-	static const char pfxs[6] = "@FKIS:";
 	unsigned long i = 0;
 
 	while (i < len) {
-		if (xnu_mux_active == 3) {
-			unsigned char c = (unsigned char)s[i++];
-			if (c == '\n') {
-				xnu_surf_b64_len = 0;
-				xnu_surf_rle_len = 0;
-				xnu_mux_active = 0;
-				continue;
-			}
-			if (c == '\r')
-				continue;
-			int v = xnu_b64_val(c);
-			if (v == -1)
-				continue;
-			xnu_surf_b64_vals[xnu_surf_b64_len++] = v;
-			if (xnu_surf_b64_len == 4) {
-				unsigned char out[3];
-				int v0 = xnu_surf_b64_vals[0];
-				int v1 = xnu_surf_b64_vals[1];
-				int v2 = xnu_surf_b64_vals[2];
-				int v3 = xnu_surf_b64_vals[3];
-				xnu_surf_b64_len = 0;
-				if (v0 >= 0 && v1 >= 0) {
-					unsigned long out_n = 1;
-					out[0] = (unsigned char)((v0 << 2) | (v1 >> 4));
-					if (v2 >= 0) {
-						out[1] = (unsigned char)(((v1 & 0xF) << 4) | (v2 >> 2));
-						out_n = 2;
-						if (v3 >= 0) {
-							out[2] = (unsigned char)(((v2 & 3) << 6) | v3);
-							out_n = 3;
-						}
-					}
-					xnu_surf_emit_bytes(out, out_n);
-				}
-			}
-			continue;
-		}
-		if (xnu_mux_active == 2) {
-			char c = s[i++];
-			if (c == '\n') {
-				xnu_mux_active = 0;
-				continue;
-			}
-			if (c == '\r')
-				continue;
-			if (c == ' ') {
-				xnu_surf_hdr_spaces++;
-				if (xnu_surf_hdr_spaces >= 2) {
-					xnu_surf_parse_hdr();
-					xnu_mux_active = 3;
-					continue;
-				}
-			}
-			if (xnu_surf_hdr_len < sizeof(xnu_surf_hdr_buf) - 1)
-				xnu_surf_hdr_buf[xnu_surf_hdr_len++] = c;
-			continue;
-		}
-
 		char c = s[i++];
 		if (xnu_mux_len == 0 && xnu_mux_active == 0) {
 			if (c == '@') {
@@ -263,22 +122,10 @@ static void xnu_console_write_mux(const char *s, unsigned long len)
 			continue;
 		}
 		if (xnu_mux_active == 0) {
-			int match1 = (xnu_mux_len < 6 && c == pfx1[xnu_mux_len]);
-			int matchs = (xnu_mux_len < 6 && c == pfxs[xnu_mux_len]);
-			if (xnu_mux_len >= 5) {
-				match1 = (xnu_mux_buf[4] == '1' && c == ':');
-				matchs = (xnu_mux_buf[4] == 'S' && c == ':');
-			}
-			if (match1 || matchs) {
+			if (xnu_mux_len < sizeof(pfx1) && c == pfx1[xnu_mux_len]) {
 				xnu_mux_buf[xnu_mux_len++] = c;
-				if (xnu_mux_len == 6) {
-					if (xnu_mux_buf[4] == '1') {
-						xnu_mux_active = 1;
-					} else {
-						xnu_mux_active = 2;
-						xnu_surf_hdr_len = 0;
-						xnu_surf_hdr_spaces = 0;
-					}
+				if (xnu_mux_len == sizeof(pfx1)) {
+					xnu_mux_active = 1;
 					xnu_mux_len = 0;
 				}
 				continue;
@@ -334,7 +181,7 @@ static struct fki_region xnu_bitmap_regs[4];
 static unsigned int *xnu_chunk_bitmap;
 static struct fki_region xnu_fb_mem;
 static void *xnu_shrinker_handle;
-static volatile unsigned char xnu_dyn_lock_flag;
+static void *xnu_dyn_mtx;
 
 static unsigned long long *window_l1;
 static fki_u64 window_l1_pa;
@@ -343,17 +190,12 @@ static int xnu_pml4_510_installed;
 
 static inline void xnu_dyn_lock(void)
 {
-	unsigned int spins = 0;
-	while (__atomic_test_and_set(&xnu_dyn_lock_flag, __ATOMIC_ACQUIRE)) {
-		__builtin_ia32_pause();
-		if ((++spins & 0x3FFU) == 0)
-			fki_yield();
-	}
+	fki_mutex_lock(xnu_dyn_mtx);
 }
 
 static inline void xnu_dyn_unlock(void)
 {
-	__atomic_clear(&xnu_dyn_lock_flag, __ATOMIC_RELEASE);
+	fki_mutex_unlock(xnu_dyn_mtx);
 }
 
 static int xnu_dyn_cur_mb_get(char *buf, const struct kernel_param *kp)
@@ -701,6 +543,34 @@ static int xnu_dyn_alloc_chunk_locked(int init_free, u64_t *out_pa)
 	return 0;
 }
 
+/* An IOMemoryDescriptor in XNU wires these pages until the importer
+ * releases its token. Also verify each page belongs to this XNU instance
+ * and is a live, individually refcounted page. */
+static int xnu_surface_validate(const unsigned int *pfns, unsigned int count)
+{
+	struct xnu_dyn_chunk_rec *rec = NULL;
+	unsigned int i, j;
+
+	/* FKI holds xnu_dyn_mtx through get_page(). */
+	if (!xnu_dyn_recs) return -ENODEV;
+	for (j = 0; j < count; ++j) {
+		u64_t pa = (u64_t)pfns[j] << 12;
+		u64_t base = pa & ~(XNU_DYN_CHUNK_BYTES - 1ULL);
+		unsigned int page = pfns[j] & 511U;
+
+		if (!rec || rec->pa != base) {
+			for (i = 0; i < XNU_DYN_MAX_CHUNKS; ++i)
+				if (xnu_dyn_recs[i].in_use && xnu_dyn_recs[i].pa == base)
+					break;
+			if (i == XNU_DYN_MAX_CHUNKS) return -ERANGE;
+			rec = &xnu_dyn_recs[i];
+		}
+		if (!(rec->live_mask[page >> 6] & (1ULL << (page & 63U))))
+			return -ESTALE;
+	}
+	return 0;
+}
+
 static u64_t xnu_free_ok_buf[512];
 
 static unsigned long xnu_dyn_free_pages_locked(u64_t *pa_arr, unsigned long count)
@@ -770,6 +640,43 @@ static unsigned long xnu_dyn_free_pages_locked(u64_t *pa_arr, unsigned long coun
 	return freed;
 }
 
+struct xnu_mem_alloc_ctx {
+	u64_t chunks_pa[16];
+	unsigned int max_n;
+	unsigned int got;
+};
+
+struct xnu_mem_free_ctx {
+	u64_t *pages_pa;
+	unsigned int cnt;
+	unsigned long freed;
+};
+
+static void xnu_mem_alloc_sleepable(void *p)
+{
+	struct xnu_mem_alloc_ctx *c = p;
+	unsigned int got = 0;
+
+	xnu_dyn_lock();
+	while (got < c->max_n) {
+		u64_t pa = 0;
+		if (xnu_dyn_alloc_chunk_locked(0, &pa) != 0)
+			break;
+		c->chunks_pa[got++] = pa;
+	}
+	xnu_dyn_unlock();
+	c->got = got;
+}
+
+static void xnu_mem_free_sleepable(void *p)
+{
+	struct xnu_mem_free_ctx *c = p;
+
+	xnu_dyn_lock();
+	c->freed = xnu_dyn_free_pages_locked(c->pages_pa, c->cnt);
+	xnu_dyn_unlock();
+}
+
 static unsigned long xnu_shrink_cb(void *ctx, unsigned long nr_to_scan, int do_scan)
 {
 	long long free_pages, cur_pages, floor_pages, reclaimable;
@@ -784,7 +691,7 @@ static unsigned long xnu_shrink_cb(void *ctx, unsigned long nr_to_scan, int do_s
 		return do_scan ? ~0UL : 0;
 
 	free_pages = __atomic_load_n(&xnu_dyn_meta->cur_free_pages, __ATOMIC_RELAXED);
-	reclaimable = (free_pages > 8192LL) ? (free_pages - 8192LL) : 0;
+	reclaimable = (free_pages > 16384LL) ? (free_pages - 16384LL) : 0;
 	if (reclaimable > cur_pages - floor_pages)
 		reclaimable = cur_pages - floor_pages;
 	if (reclaimable <= 0)
@@ -804,7 +711,7 @@ static unsigned long xnu_shrink_cb(void *ctx, unsigned long nr_to_scan, int do_s
 			__atomic_add_fetch(&xnu_dyn_meta->reclaim_req_pages, want - pending, __ATOMIC_SEQ_CST);
 			if (xnu_dom) {
 				for (int i = 0; i < xnu_active_ncpus; i++)
-					fki_dom_kick_cpu(xnu_dom, xnu_cpu_states[i].linux_cpu);
+					fki_dom_kick_cpu(xnu_dom, i);
 			}
 		}
 		return ~0UL; /* SHRINK_STOP: async balloon reclaim by XNU thread */
@@ -812,6 +719,17 @@ static unsigned long xnu_shrink_cb(void *ctx, unsigned long nr_to_scan, int do_s
 }
 
 static void xnu_window_teardown(void);
+
+/* XNU can recycle boot-loader pages into userspace after startup.
+ * Keep the large physical mappings and the no-balloon rule, but split
+ * Linux references so a wired application page can outlive XNU teardown. */
+static void xnu_boot_chunk_release(struct fki_region *region)
+{
+	unsigned int j;
+	for (j = 0; j < 512; ++j)
+		fki_split_page_free(region->pa + ((u64_t)j << 12));
+	memset(region, 0, sizeof(*region));
+}
 
 static int xnu_window_setup(unsigned long bytes, unsigned long boot_bytes)
 {
@@ -849,6 +767,7 @@ static int xnu_window_setup(unsigned long bytes, unsigned long boot_bytes)
 		return -16;
 	}
 
+	if (!xnu_dyn_mtx) xnu_dyn_mtx = fki_mutex_create();
 	xnu_dyn_recs = (struct xnu_dyn_chunk_rec *)fki_kvzalloc(sizeof(*xnu_dyn_recs) * XNU_DYN_MAX_CHUNKS);
 	xnu_meta_pages = (struct fki_region *)fki_kvzalloc(sizeof(*xnu_meta_pages) * XNU_META_MAX_PAGES);
 	if (!xnu_dyn_recs || !xnu_meta_pages) {
@@ -900,10 +819,10 @@ static int xnu_window_setup(unsigned long bytes, unsigned long boot_bytes)
 	xnu_boot_chunks_cnt = 0;
 	for (i = 0; i < (unsigned int)boot_chunks; i++) {
 		struct xnu_dyn_chunk_rec *rec = &xnu_dyn_recs[i];
-		err = fki_chunk_alloc_meta(9, &xnu_boot_chunks[i]);
+		err = fki_chunk_split_alloc(9, &xnu_boot_chunks[i], 1);
 		if (err) goto err_fail;
 		if ((u64_t)xnu_boot_chunks[i].pa + XNU_DYN_CHUNK_BYTES > XNU_DYN_MAX_PA) {
-			fki_chunk_free(&xnu_boot_chunks[i]);
+			xnu_boot_chunk_release(&xnu_boot_chunks[i]);
 			err = -34;
 			goto err_fail;
 		}
@@ -916,6 +835,7 @@ static int xnu_window_setup(unsigned long bytes, unsigned long boot_bytes)
 		rec->pa = (u64_t)xnu_boot_chunks[i].pa;
 		rec->in_use = 1;
 		rec->boot_pinned = 1;
+		memset(rec->live_mask, 0xff, sizeof(rec->live_mask));
 		rec->init_free = 0;
 		rec->live_count = 512;
 		err = xnu_map_chunk_510_locked(rec, 0);
@@ -997,7 +917,7 @@ static void xnu_window_teardown(void)
 		xnu_dyn_recs = 0;
 	}
 	for (i = 0; i < xnu_boot_chunks_cnt; i++)
-		fki_chunk_free(&xnu_boot_chunks[i]);
+		xnu_boot_chunk_release(&xnu_boot_chunks[i]);
 	xnu_boot_chunks_cnt = 0;
 	if (xnu_meta_pages) {
 		for (i = 0; i < xnu_meta_pages_cnt; i++)
@@ -1017,10 +937,12 @@ static void xnu_window_teardown(void)
 	}
 	xnu_dyn_meta = 0;
 	xnu_chunk_bitmap = 0;
+	if (xnu_dyn_mtx) { fki_mutex_destroy(xnu_dyn_mtx); xnu_dyn_mtx = 0; }
 }
 
 static u64_t xnu_pf_last_far[XNU_MAX_CPUS];
 static u64_t xnu_pf_last_rip[XNU_MAX_CPUS];
+static u64_t xnu_pf_last_rsp[XNU_MAX_CPUS];
 static u64_t xnu_pf_last_esr[XNU_MAX_CPUS];
 static u64_t xnu_pf_last_tsc[XNU_MAX_CPUS];
 static u32_t xnu_pf_repeat[XNU_MAX_CPUS];
@@ -1036,9 +958,15 @@ static int xnu_fault_handler(unsigned long far, unsigned long esr, void *regs)
 		int cidx = st ? (st->xnu_cpu_idx & 7) : 0;
 		volatile u64_t *pf_busy = a_pf_busy ? &((volatile u64_t *)a_pf_busy)[cidx] : 0;
 		u64_t now_tsc = fki_counter();
+		/*
+		 * Only flag a true stuck #PF retry loop (identical rip/rsp/far/esr within ~15us
+		 * repeating thousands of times). Normal userland malloc->read->free loops reuse
+		 * the exact same user VA in copyio/__bcopy hundreds of times at <500us/iter.
+		 */
 		if (far == xnu_pf_last_far[cidx] && rip == xnu_pf_last_rip[cidx] &&
-		    esr == xnu_pf_last_esr[cidx] && (now_tsc - xnu_pf_last_tsc[cidx]) < 2000000ULL) {
-			if (++xnu_pf_repeat[cidx] >= 64) {
+		    rsp == xnu_pf_last_rsp[cidx] && esr == xnu_pf_last_esr[cidx] &&
+		    (now_tsc - xnu_pf_last_tsc[cidx]) < 50000ULL) {
+			if (++xnu_pf_repeat[cidx] >= 4096) {
 				logkv("xnu: REPEAT #PF LOOP far", far);
 				logkv("xnu: REPEAT #PF LOOP rip", rip);
 				logkv("xnu: REPEAT #PF LOOP err", esr);
@@ -1048,6 +976,7 @@ static int xnu_fault_handler(unsigned long far, unsigned long esr, void *regs)
 		} else {
 			xnu_pf_last_far[cidx] = far;
 			xnu_pf_last_rip[cidx] = rip;
+			xnu_pf_last_rsp[cidx] = rsp;
 			xnu_pf_last_esr[cidx] = esr;
 			xnu_pf_repeat[cidx] = 0;
 		}
@@ -1286,34 +1215,32 @@ long xnu_hook(unsigned long stage, unsigned long a1, unsigned long a2)
 		return 0;
 	case LINUX64_CALL_MEM_ALLOC: {
 		struct xnu_fki_mem_alloc_req *req = (struct xnu_fki_mem_alloc_req *)a1;
-		unsigned int max_n, got = 0;
+		struct xnu_mem_alloc_ctx ctx;
+		unsigned int i;
 		if (!dyn_ram || !req)
 			return 0;
-		max_n = req->want_chunks;
-		if (max_n > 16) max_n = 16;
-		xnu_dyn_lock();
-		while (got < max_n) {
-			u64_t pa = 0;
-			if (xnu_dyn_alloc_chunk_locked(0, &pa) != 0)
-				break;
-			req->chunks_pa[got++] = pa;
-		}
-		xnu_dyn_unlock();
-		req->got_chunks = got;
+		ctx.max_n = req->want_chunks;
+		if (ctx.max_n > 16) ctx.max_n = 16;
+		ctx.got = 0;
+		fki_sleepable_run(xnu_mem_alloc_sleepable, &ctx);
+		refresh_tss_sp0();
+		for (i = 0; i < ctx.got; i++)
+			req->chunks_pa[i] = ctx.chunks_pa[i];
+		req->got_chunks = ctx.got;
 		return 0; /* MUST return 0: xnu_world_upcall aborts on non-zero! */
 	}
 	case LINUX64_CALL_MEM_FREE_PAGES: {
 		struct xnu_fki_mem_free_req *req = (struct xnu_fki_mem_free_req *)a1;
-		unsigned int cnt;
-		unsigned long freed = 0;
+		struct xnu_mem_free_ctx ctx;
 		if (!dyn_ram || !req)
 			return 0;
-		cnt = req->count;
-		if (cnt > 256) cnt = 256;
-		xnu_dyn_lock();
-		freed = xnu_dyn_free_pages_locked((u64_t *)req->pages_pa, cnt);
-		xnu_dyn_unlock();
-		req->freed = (unsigned int)freed;
+		ctx.pages_pa = (u64_t *)req->pages_pa;
+		ctx.cnt = req->count;
+		if (ctx.cnt > 256) ctx.cnt = 256;
+		ctx.freed = 0;
+		fki_sleepable_run(xnu_mem_free_sleepable, &ctx);
+		refresh_tss_sp0();
+		req->freed = (unsigned int)ctx.freed;
 		return 0; /* MUST return 0: xnu_world_upcall aborts on non-zero! */
 	}
 	case LINUX64_CALL_PML4_UPPER_COPY:
@@ -1466,6 +1393,27 @@ struct xnu_boot_video {
 	u32_t v_resv[6];
 	u64_t v_baseAddr;
 };
+
+/* Append "<key><hex>" to the boot command line; returns the new length. */
+static unsigned long xnu_cmdline_add_hex(char *cl, unsigned long len, unsigned long cap,
+					 const char *key, u64_t v)
+{
+	char hex[17];
+	int n = 0, i;
+
+	do {
+		hex[n++] = "0123456789abcdef"[v & 0xf];
+		v >>= 4;
+	} while (v && n < 16);
+	if (len + x_strlen(key) + (unsigned long)n + 1 > cap)
+		return len;
+	while (*key)
+		cl[len++] = *key++;
+	for (i = n - 1; i >= 0; i--)
+		cl[len++] = hex[i];
+	cl[len] = 0;
+	return len;
+}
 
 struct xnu_x86_boot_args {
 	unsigned short Revision;
@@ -1715,38 +1663,51 @@ static int run_m2(void)
 
 	build_adt(dt_va, 0x20000, &dt_len, tc_pa, tc_sz);
 
-	/* Multi-chunk EFI memory map using real non-contiguous host physical addresses (ZERO CMA!) */
+	/*
+	 * EFI memory map of the boot window (kEfiLoaderData) and initial free RAM
+	 * (kEfiConventionalMemory), as non-contiguous host 2 MiB chunks. XNU walks
+	 * its regions in map order and pmap_startup() asserts strictly increasing
+	 * page numbers, while i386_vm_init() merges a free chunk into a directly
+	 * preceding boot chunk. So every entry goes out in one ascending order.
+	 */
 	unsigned int nmmap = 0;
 	{
-		u64_t boot_total = (u64_t)xnu_boot_chunks_cnt << 21;
-		unsigned int ci;
-		/* Emit kEfiLoaderData descriptors for [0 .. boot_total) split per 2 MiB boot chunk */
-		for (ci = 0; ci < xnu_boot_chunks_cnt && nmmap < 500; ci++) {
-			mmap[nmmap].Type = 2; /* kEfiLoaderData */
-			mmap[nmmap].PhysicalStart = xnu_boot_chunks[ci].pa;
-			mmap[nmmap].VirtualStart = XNU_HIGH_BASE + ((u64_t)ci << 21);
+		static struct { u64_t pa; u64_t va; u32_t type; } ents[XNU_BOOT_MAX_CHUNKS + 512];
+		unsigned int n = 0, ci, si, sj;
+
+		for (ci = 0; ci < xnu_boot_chunks_cnt; ci++) {
+			ents[n].pa = xnu_boot_chunks[ci].pa;
+			ents[n].va = XNU_HIGH_BASE + ((u64_t)ci << 21);
+			ents[n].type = 2; /* kEfiLoaderData */
+			n++;
+		}
+		for (ci = 0; ci < XNU_DYN_MAX_CHUNKS && n < ARRAY_SIZE(ents); ci++) {
+			if (!xnu_dyn_recs[ci].in_use || !xnu_dyn_recs[ci].init_free)
+				continue;
+			ents[n].pa = xnu_dyn_recs[ci].pa;
+			ents[n].va = 0;
+			ents[n].type = 7; /* kEfiConventionalMemory */
+			n++;
+		}
+		for (si = 1; si < n; si++) {
+			typeof(ents[0]) key = ents[si];
+			for (sj = si; sj > 0 && ents[sj - 1].pa > key.pa; sj--)
+				ents[sj] = ents[sj - 1];
+			ents[sj] = key;
+		}
+		for (si = 0; si < n && nmmap < 500; si++) {
+			if (ents[si].type == 7 && nmmap > 0 && mmap[nmmap - 1].Type == 7 &&
+			    mmap[nmmap - 1].PhysicalStart + (mmap[nmmap - 1].NumberOfPages << 12) == ents[si].pa) {
+				mmap[nmmap - 1].NumberOfPages += 512;
+				continue;
+			}
+			mmap[nmmap].Type = ents[si].type;
+			mmap[nmmap].PhysicalStart = ents[si].pa;
+			mmap[nmmap].VirtualStart = ents[si].va;
 			mmap[nmmap].NumberOfPages = 512;
 			mmap[nmmap].Attribute = 0xf;
 			nmmap++;
 		}
-		/* Emit kEfiConventionalMemory descriptors for all initial dynamic 2 MiB chunks */
-		for (ci = 0; ci < XNU_DYN_MAX_CHUNKS && nmmap < 500; ci++) {
-			if (!xnu_dyn_recs[ci].in_use || !xnu_dyn_recs[ci].init_free)
-				continue;
-			/* Coalesce with previous descriptor if physically adjacent */
-			if (nmmap > 0 && mmap[nmmap - 1].Type == 7 &&
-			    mmap[nmmap - 1].PhysicalStart + (mmap[nmmap - 1].NumberOfPages << 12) == xnu_dyn_recs[ci].pa) {
-				mmap[nmmap - 1].NumberOfPages += 512;
-			} else {
-				mmap[nmmap].Type = 7; /* kEfiConventionalMemory */
-				mmap[nmmap].PhysicalStart = xnu_dyn_recs[ci].pa;
-				mmap[nmmap].VirtualStart = 0;
-				mmap[nmmap].NumberOfPages = 512;
-				mmap[nmmap].Attribute = 0xf;
-				nmmap++;
-			}
-		}
-		(void)boot_total;
 	}
 
 	ba->Revision = (img.filetype == MH_FILESET) ? 1 : 0;
@@ -1754,11 +1715,27 @@ static int run_m2(void)
 	ba->efiMode = 64;
 	ba->debugMode = 0;
 	ba->flags = 0;
+	/* The surface pool is registered before boot so its physical range can be
+	 * handed to the XnuHost kext, which maps it into the window agent. */
+	if (fb_bytes && fki_dom_winsurf_register(xnu_dom, "fki-xnu-winsurf", 64UL << 20) == 0)
+		xnu_winsurf_va = fki_dom_winsurf_va(xnu_dom, &xnu_winsurf_bytes);
 	cmdlen = x_strlen(bootargs);
 	if (cmdlen >= sizeof(ba->CommandLine))
 		cmdlen = sizeof(ba->CommandLine) - 1;
 	x_memcpy(ba->CommandLine, bootargs, cmdlen);
 	ba->CommandLine[cmdlen] = 0;
+	if (xnu_winsurf_va && fki_dom_winsurf_pa(xnu_dom)) {
+		cmdlen = xnu_cmdline_add_hex(ba->CommandLine, cmdlen, sizeof(ba->CommandLine),
+					     " trike_ws=0x", fki_dom_winsurf_pa(xnu_dom));
+		cmdlen = xnu_cmdline_add_hex(ba->CommandLine, cmdlen, sizeof(ba->CommandLine),
+					     " trike_wssz=0x", xnu_winsurf_bytes);
+		if (dyn_ram && xnu_dyn_mtx) {
+			u64_t table = fki_dom_surface_table(xnu_dom, xnu_surface_validate, xnu_dyn_mtx);
+			if (table)
+				cmdlen = xnu_cmdline_add_hex(ba->CommandLine, cmdlen, sizeof(ba->CommandLine),
+							     " trike_leases=0x", table);
+		}
+	}
 	ba->MemoryMap = (u32_t)(data_off + 0x2000);
 	ba->MemoryMapSize = (u32_t)(nmmap * sizeof(*mmap));
 	ba->MemoryMapDescriptorSize = (u32_t)sizeof(*mmap);
@@ -1792,8 +1769,6 @@ static int run_m2(void)
 		fki_dom_fb_register(xnu_dom, "fki-xnu-fb", fb_pa, (unsigned long)fb_bytes,
 				    (unsigned int)fb_width, (unsigned int)fb_height,
 				    (unsigned int)fb_width * 4U, 32U);
-		if (fki_dom_winsurf_register(xnu_dom, "fki-xnu-winsurf", 64UL << 20) == 0)
-			xnu_winsurf_va = fki_dom_winsurf_va(xnu_dom, &xnu_winsurf_bytes);
 	}
 
 	if (fb_bytes && fb_dump && fb_dump[0]) {
@@ -1999,7 +1974,8 @@ static int __init xnu_init(void)
 	xnu_mux_active = 0;
 	if (fki_dom_chan_open(xnu_dom, 1) == 0)
 		xnu_chan1_open = 1;
-	err = fki_dom_fault_register(xnu_dom, XNU_HIGH_BASE, 0xffffffffff000000ULL, xnu_fault_handler);
+	/* XNU lives below Linux's kernel text at PDPT[510]; a wider range would claim host faults */
+	err = fki_dom_fault_register(xnu_dom, XNU_HIGH_BASE, XNU_HOST_TEXT_BASE, xnu_fault_handler);
 	if (err) {
 		logkv("xnu: fki_dom_fault_register failed", (u64_t)(long)err);
 		fki_dom_chan_close(xnu_dom, 0);

@@ -1,5 +1,6 @@
 {
   delib,
+  inputs,
   pkgs,
   ...
 }:
@@ -11,36 +12,74 @@ delib.module {
   };
 
   home.ifEnabled = let
-    heliumUnwrapped = pkgs.appimageTools.wrapType2 rec {
+    lock = builtins.fromJSON (builtins.readFile ../../.tack/pins.lock.json);
+    helium = pkgs.stdenvNoCC.mkDerivation {
       pname = "helium";
-      version = "0.12.1.1";
+      inherit (lock.helium-src) version;
+      src = inputs.helium-src;
+      unpackCmd = "tar -xJf $curSrc";
+      dontStrip = true;
+      dontWrapQtApps = true;
 
-      src = pkgs.fetchurl {
-        url = "https://github.com/imputnet/helium-linux/releases/download/${version}/${pname}-${version}-x86_64.AppImage";
-        sha256 = "sha256-+UE+JqQtxbA5szPvAohapXlES21VBOdNsV6Ej1dRRfs=";
-      };
+      nativeBuildInputs = with pkgs; [autoPatchelfHook makeWrapper];
+      buildInputs = with pkgs; [
+        alsa-lib
+        at-spi2-core
+        cairo
+        cups
+        dbus
+        expat
+        glib
+        kdePackages.qtbase
+        libgbm
+        libx11
+        libxcb
+        libxcomposite
+        libxdamage
+        libxext
+        libxfixes
+        libxkbcommon
+        libxrandr
+        nspr
+        nss
+        pango
+        stdenv.cc.cc.lib
+      ];
 
-      extraInstallCommands = let
-        contents = pkgs.appimageTools.extract {inherit pname version src;};
-      in ''
-        install -m 444 -D ${contents}/${pname}.desktop -t $out/share/applications
-        substituteInPlace $out/share/applications/${pname}.desktop \
-          --replace 'Exec=AppRun' 'Exec=${pname}'
-        cp -r ${contents}/usr/share/icons $out/share
-      '';
-    };
+      # Chromium loads these at runtime.
+      runtimeDependencies = with pkgs;
+        map lib.getLib [
+          gtk3
+          libdrm
+          libGL
+          libpulseaudio
+          libva
+          pipewire
+          systemd
+          vulkan-loader
+          wayland
+        ];
 
-    # Pin Helium to KWallet6 so launching outside Plasma (e.g. from Gamescope
-    # Gaming Mode) never falls back to Chromium's unencrypted basic (v10) store
-    # and wipes existing v11 cookies.
-    helium = pkgs.symlinkJoin {
-      name = "helium-${heliumUnwrapped.version}";
-      paths = [heliumUnwrapped];
-      nativeBuildInputs = [pkgs.makeWrapper];
-      postBuild = ''
-        wrapProgram "$out/bin/helium" \
+      installPhase = ''
+        runHook preInstall
+        dest="$out/opt/helium"
+        mkdir -p "$dest" "$out/bin"
+        cp -a . "$dest/"
+        rm -f "$dest/libqt5_shim.so" # Plasma uses Qt 6.
+        install -Dm644 helium.desktop "$out/share/applications/helium.desktop"
+        install -Dm644 product_logo_256.png "$out/share/icons/hicolor/256x256/apps/helium.png"
+
+        # Use the NixOS driver search paths for Vulkan.
+        ln -sfT ${pkgs.lib.getLib pkgs.vulkan-loader}/lib/libvulkan.so.1 "$dest/libvulkan.so.1"
+
+        # Keep the same cookie encryption backend outside Plasma, too.
+        makeWrapper "$dest/helium" "$out/bin/helium" \
+          --set CHROME_WRAPPER "$out/bin/helium" \
           --add-flags "--password-store=kwallet6"
+        runHook postInstall
       '';
+
+      meta.mainProgram = "helium";
     };
   in {
     home.packages = [helium];

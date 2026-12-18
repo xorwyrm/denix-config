@@ -716,6 +716,46 @@ static int nt_dyn_alloc_one_locked(bool init_free, u64 *out_pa)
 	return 0;
 }
 
+struct nt_mem_alloc_ctx {
+	struct nt_fki_mem_chunk got[32];
+	unsigned long max_n;
+	unsigned long count;
+};
+
+struct nt_mem_free_ctx {
+	u64 pa;
+	int rc;
+};
+
+static int nt_dyn_free_one_locked(u64 pa);
+
+static void nt_mem_alloc_sleepable(void *p)
+{
+	struct nt_mem_alloc_ctx *c = p;
+	unsigned long got = 0;
+
+	mutex_lock(&nt_dyn_lock);
+	while (got < c->max_n) {
+		u64 pa = 0;
+		if (nt_dyn_alloc_one_locked(false, &pa) != 0)
+			break;
+		c->got[got].pa = pa;
+		c->got[got].size = NT_DYN_CHUNK_BYTES;
+		got++;
+	}
+	mutex_unlock(&nt_dyn_lock);
+	c->count = got;
+}
+
+static void nt_mem_free_sleepable(void *p)
+{
+	struct nt_mem_free_ctx *c = p;
+
+	mutex_lock(&nt_dyn_lock);
+	c->rc = nt_dyn_free_one_locked(c->pa);
+	mutex_unlock(&nt_dyn_lock);
+}
+
 static int nt_dyn_free_one_locked(u64 pa)
 {
 	struct nt_dyn_chunk_rec *rec = NULL;
@@ -782,7 +822,7 @@ static unsigned long nt_shrink_cb(void *ctx, unsigned long nr_to_scan, int do_sc
 		return do_scan ? SHRINK_STOP : 0;
 
 	free_pages = READ_ONCE(nt_dyn_meta->cur_free_pages);
-	free_chunks = (free_pages > 4096) ? ((free_pages - 4096) >> 9) : 0;
+	free_chunks = (free_pages > 12288) ? ((free_pages - 12288) >> 9) : 0;
 	reclaimable = min_t(s64, free_chunks, cur_chunks - floor_chunks);
 	if (reclaimable <= 0)
 		return do_scan ? SHRINK_STOP : 0;
@@ -803,7 +843,7 @@ static unsigned long nt_shrink_cb(void *ctx, unsigned long nr_to_scan, int do_sc
 				for (i = 0; i < nt_ncpus; i++) {
 					WRITE_ONCE(nt_cpu_states[i].ipi_wake, 1U);
 					smp_mb();
-					fki_dom_kick_cpu(nt_dom, nt_cpu_states[i].linux_cpu);
+					fki_dom_kick_cpu(nt_dom, i);
 				}
 			}
 		}
@@ -1474,37 +1514,29 @@ long nt_hook(unsigned long call, unsigned long a1, unsigned long a2, unsigned lo
 
 	case NT_FKI_CALL_MEM_ALLOC: {
 		struct nt_fki_mem_chunk *arr = (struct nt_fki_mem_chunk *)a1;
+		struct nt_mem_alloc_ctx ctx;
 		unsigned long max_n = a2;
-		unsigned long got = 0;
 		if (!dyn_ram || !arr || max_n == 0)
 			return 0;
 		if (max_n > 32)
 			max_n = 32;
-		mutex_lock(&nt_dyn_lock);
-		while (got < max_n) {
-			u64 pa = 0;
-			if (nt_dyn_alloc_one_locked(false, &pa) != 0)
-				break;
-			arr[got].pa = pa;
-			arr[got].size = NT_DYN_CHUNK_BYTES;
-			got++;
-		}
-		mutex_unlock(&nt_dyn_lock);
+		ctx.max_n = max_n;
+		ctx.count = 0;
+		fki_sleepable_run(nt_mem_alloc_sleepable, &ctx);
+		if (ctx.count > 0)
+			memcpy(arr, ctx.got, ctx.count * sizeof(ctx.got[0]));
 		if (ret_out)
-			*ret_out = got;
+			*ret_out = ctx.count;
 		return 0;
 	}
 
 	case NT_FKI_CALL_MEM_FREE: {
-		u64 pa = (u64)a1;
-		int frc;
-		if (!dyn_ram || !pa)
+		struct nt_mem_free_ctx ctx = { .pa = (u64)a1, .rc = -EINVAL };
+		if (!dyn_ram || !ctx.pa)
 			return 0;
-		mutex_lock(&nt_dyn_lock);
-		frc = nt_dyn_free_one_locked(pa);
-		mutex_unlock(&nt_dyn_lock);
+		fki_sleepable_run(nt_mem_free_sleepable, &ctx);
 		if (ret_out)
-			*ret_out = (frc == 0) ? 1UL : 0UL;
+			*ret_out = (ctx.rc == 0) ? 1UL : 0UL;
 		return 0;
 	}
 

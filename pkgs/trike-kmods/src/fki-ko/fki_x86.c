@@ -35,11 +35,14 @@
 #include <asm/processor.h>
 #include <asm/special_insns.h>
 #include <asm/tlbflush.h>
+#include <asm/trapnr.h>
 #include <asm/tsc.h>
 
 void fki_run_on_stack(void (*fn)(void *), void *arg, void *top);
 void fki_early_ret(void);
 NOKPROBE_SYMBOL(fki_early_ret);
+void fki_ret1(void);
+NOKPROBE_SYMBOL(fki_ret1);
 
 unsigned long fki_caps(void)
 {
@@ -309,6 +312,44 @@ static int fki_try_emulate_msr_gp(struct pt_regs *regs, unsigned long err)
 }
 NOKPROBE_SYMBOL(fki_try_emulate_msr_gp);
 
+/*
+ * Traps other than #PF (#UD, #GP, #DE, ...) taken in foreign kernel code.
+ * Claiming them in fixup_exception() makes Linux's trap code return at once.
+ * The die() hook below catches them too late: do_trap() goes on to signal the
+ * vCPU kthread, and show_signal()'s print_vma_addr() dereferences its NULL mm.
+ */
+static int fki_fixup_pre(struct kprobe *p, struct pt_regs *kregs)
+{
+	struct pt_regs *regs = (struct pt_regs *)kregs->di;
+	int trapnr = (int)kregs->si;
+	unsigned long err = kregs->dx;
+	unsigned long rip;
+	int i;
+
+	if (!regs || user_mode(regs) || trapnr == X86_TRAP_PF)
+		return 0;
+	rip = instruction_pointer(regs);
+	for (i = 0; i < FKI_MAX_FAULT_SLOTS; i++) {
+		int (*h)(unsigned long, unsigned long, void *) = smp_load_acquire(&fki_fault_slots[i].handler);
+
+		if (!h || !fki_in_range(rip, READ_ONCE(fki_fault_slots[i].lo), READ_ONCE(fki_fault_slots[i].hi)))
+			continue;
+		if (trapnr == X86_TRAP_GP && fki_try_emulate_msr_gp(regs, err))
+			goto handled;
+		pr_warn("fki: foreign exception: trap %d err=%#lx rip=%#lx rsp=%#lx\n",
+			trapnr, err, rip, regs->sp);
+		if (h(0, err | (1UL << 63), regs) == 0)
+			goto handled;
+		return 0;
+	}
+	return 0;
+
+handled:
+	instruction_pointer_set(kregs, (unsigned long)fki_ret1);
+	return 1;
+}
+NOKPROBE_SYMBOL(fki_fixup_pre);
+
 static int fki_die_pre(struct kprobe *p, struct pt_regs *kregs)
 {
 	const char *str = (const char *)kregs->di;
@@ -486,7 +527,9 @@ static struct kprobe fki_pf_kp = { .symbol_name = "page_fault_oops", .pre_handle
 static struct kprobe fki_die_kp = { .symbol_name = "die", .pre_handler = fki_die_pre };
 static struct kprobe fki_die_addr_kp = { .symbol_name = "die_addr", .pre_handler = fki_die_addr_pre };
 static struct kprobe fki_spur_kp = { .symbol_name = "spurious_kernel_fault_check", .pre_handler = fki_spur_pre };
+static struct kprobe fki_fixup_kp = { .symbol_name = "fixup_exception", .pre_handler = fki_fixup_pre };
 static int fki_probes_installed, fki_die_registered, fki_die_addr_registered, fki_spur_registered;
+static int fki_fixup_registered;
 
 static int fki_fault_probes_enable_locked(void)
 {
@@ -518,6 +561,13 @@ static int fki_fault_probes_enable_locked(void)
 	fki_spur_kp.symbol_name = "spurious_kernel_fault_check";
 	fki_spur_kp.pre_handler = fki_spur_pre;
 	fki_spur_registered = register_kprobe(&fki_spur_kp) == 0;
+
+	memset(&fki_fixup_kp, 0, sizeof(fki_fixup_kp));
+	fki_fixup_kp.symbol_name = "fixup_exception";
+	fki_fixup_kp.pre_handler = fki_fixup_pre;
+	fki_fixup_registered = register_kprobe(&fki_fixup_kp) == 0;
+	if (!fki_fixup_registered)
+		pr_warn("fki: no fixup_exception() probe: foreign traps fall back to die()\n");
 	return 0;
 }
 
@@ -537,6 +587,10 @@ static void fki_fault_probes_disable_locked(void)
 	if (fki_spur_registered) {
 		unregister_kprobe(&fki_spur_kp);
 		fki_spur_registered = 0;
+	}
+	if (fki_fixup_registered) {
+		unregister_kprobe(&fki_fixup_kp);
+		fki_fixup_registered = 0;
 	}
 	fki_probes_installed = 0;
 }
@@ -959,34 +1013,62 @@ static u64 fki_host_reserve_bytes(void)
 	return auto_res;
 }
 
-static int fki_chunk_alloc_common(unsigned int order, struct fki_region *r, bool is_meta)
+static atomic_t fki_in_alloc = ATOMIC_INIT(0);
+
+struct fki_chunk_alloc_ctx {
+	unsigned int order;
+	struct fki_region *r;
+	bool is_meta;
+	int err;
+};
+
+static void fki_chunk_alloc_sleepable(void *p)
 {
-	u64 bytes = (u64)PAGE_SIZE << order;
+	struct fki_chunk_alloc_ctx *c = p;
+	u64 bytes = (u64)PAGE_SIZE << c->order;
 	u64 avail = fki_host_mem_avail_bytes();
-	u64 reserve = is_meta ? (32ULL << 20) : fki_host_reserve_bytes();
+	u64 reserve = c->is_meta ? (32ULL << 20) : fki_host_reserve_bytes();
 	struct page *pg;
 	gfp_t gfp = GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY;
 
-	if (!r || order > 10)
-		return -EINVAL;
-	if (avail < reserve + bytes)
-		return -ENOMEM;
+	if (!c->r || c->order > 10) {
+		c->err = -EINVAL;
+		return;
+	}
+	if (avail < reserve + bytes) {
+		c->err = -ENOMEM;
+		return;
+	}
 
-	pg = alloc_pages(gfp, order);
-	if (!pg && order > 0) {
+	atomic_inc(&fki_in_alloc);
+	/* A free 2 MiB block first, without waking kswapd or compacting */
+	pg = alloc_pages(gfp & ~(__GFP_RECLAIM | __GFP_NORETRY), c->order);
+	if (!pg)
+		pg = alloc_pages(gfp, c->order);
+	if (!pg && c->order > 0) {
 		/* Allow brief compaction for 2 MiB chunks if host has ample free RAM */
 		if (avail >= reserve + (bytes * 4ULL))
-			pg = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_RETRY_MAYFAIL, order);
+			pg = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_RETRY_MAYFAIL, c->order);
 	}
-	if (!pg)
-		return -ENOMEM;
+	atomic_dec(&fki_in_alloc);
+	if (!pg) {
+		c->err = -ENOMEM;
+		return;
+	}
 
-	r->va = page_address(pg);
-	r->pa = page_to_phys(pg);
-	r->size = bytes;
-	r->handle = pg;
+	c->r->va = page_address(pg);
+	c->r->pa = page_to_phys(pg);
+	c->r->size = bytes;
+	c->r->handle = pg;
 	atomic64_add((s64)bytes, &fki_dyn_bytes_live);
-	return 0;
+	c->err = 0;
+}
+
+static int fki_chunk_alloc_common(unsigned int order, struct fki_region *r, bool is_meta)
+{
+	struct fki_chunk_alloc_ctx ctx = { order, r, is_meta, -ENOMEM };
+	fki_sleepable_run(fki_chunk_alloc_sleepable, &ctx);
+	return ctx.err;
 }
 
 int fki_chunk_alloc(unsigned int order, struct fki_region *r)
@@ -1026,13 +1108,15 @@ struct fki_shrink_wrap {
 static unsigned long fki_shrink_count(struct shrinker *s, struct shrink_control *sc)
 {
 	struct fki_shrink_wrap *w = s->private_data;
+	if (atomic_read(&fki_in_alloc) > 0)
+		return 0;
 	return w && w->cb ? w->cb(w->ctx, 0, 0) : 0;
 }
 
 static unsigned long fki_shrink_scan(struct shrinker *s, struct shrink_control *sc)
 {
 	struct fki_shrink_wrap *w = s->private_data;
-	if (!w || !w->cb)
+	if (!w || !w->cb || atomic_read(&fki_in_alloc) > 0)
 		return SHRINK_STOP;
 	return w->cb(w->ctx, sc->nr_to_scan, 1);
 }
@@ -1132,12 +1216,28 @@ static void fki_tlb_flush_local(void)
 	}
 }
 
+static void fki_tlb_flush_ipi(void *unused)
+{
+	(void)unused;
+	fki_tlb_flush_local();
+}
+
+static void fki_tlb_flush_sleepable(void *unused)
+{
+	(void)unused;
+	if (!irqs_disabled() && !in_atomic()) {
+		if (p_flush_tlb_all)
+			p_flush_tlb_all();
+		else
+			on_each_cpu(fki_tlb_flush_ipi, NULL, 1);
+	} else {
+		fki_tlb_flush_local();
+	}
+}
+
 static void fki_tlb_flush(void)
 {
-	if (!irqs_disabled() && !in_atomic() && p_flush_tlb_all)
-		p_flush_tlb_all();
-	else
-		fki_tlb_flush_local();
+	fki_sleepable_run(fki_tlb_flush_sleepable, NULL);
 }
 
 /*

@@ -86,15 +86,63 @@ stdenv.mkDerivation {
             substituteInPlace plugin/backend.cpp \
               --replace-fail '#include <KWindowEffects>' '#include <KWindowEffects>
         #include <LayerShellQt/Window>
-        #include <QPointer>' \
-              --replace-fail 'region = rect;' 'region = QRegion(x, y, w, h);' \
-              --replace-fail 'KWindowEffects::enableBlurBehind(window, enable, region);' 'if (enable && (w <= 0 || h <= 0 || h >= window->height())) {
+        #include <QEvent>
+        #include <QPointer>
+        #include <QRect>
+        #include <QSize>' \
+              --replace-fail '    QRegion region;' '    if (enable && (w <= 0 || h <= 0 || h >= window->height())) {
                 return;
             }
-            KWindowEffects::enableBlurBehind(window, enable, region);
+            const QRect newRect = enable ? QRect(x, y, w, h) : QRect();
+            const bool prevEnabled = window->property("wavetaskBlurEnabled").toBool();
+            const QRect prevRect = window->property("wavetaskBlurRect").toRect();
+            const bool blurChanged = (prevEnabled != enable) || (prevRect != newRect);
+            if (blurChanged) {
+                window->setProperty("wavetaskBlurEnabled", enable);
+                window->setProperty("wavetaskBlurRect", newRect);
+                KWindowEffects::enableBlurBehind(window, enable, enable ? QRegion(newRect) : QRegion());
+            }
             if (enable && w > 0 && h > 0) {
+                bool surfaceDirty = false;
+                const int maskTop = std::max(0, y);
+                const QSize winSize = window->size();
+                const QRegion desiredMask(0, maskTop, winSize.width(), std::max(1, winSize.height() - maskTop));
+                window->setProperty("wavetaskMaskTop", maskTop);
+                if (!window->property("wavetaskMaskFilterInstalled").toBool()) {
+                    window->setProperty("wavetaskMaskFilterInstalled", true);
+                    class WaveTaskMaskGuard : public QObject {
+                    public:
+                        explicit WaveTaskMaskGuard(QWindow *w) : QObject(w), m_win(w) {}
+                        bool eventFilter(QObject *, QEvent *ev) override {
+                            const auto t = ev->type();
+                            if (t == QEvent::Resize || t == QEvent::Expose || t == QEvent::Show || t == QEvent::UpdateRequest) {
+                                if (m_win) {
+                                    const int top = m_win->property("wavetaskMaskTop").toInt();
+                                    const QSize sz = m_win->size();
+                                    if (top > 0 && top < sz.height()) {
+                                        const QRegion want(0, top, sz.width(), sz.height() - top);
+                                        if (m_win->mask() != want) {
+                                            m_win->setMask(want);
+                                        }
+                                    }
+                                }
+                            }
+                            return false;
+                        }
+                    private:
+                        QPointer<QWindow> m_win;
+                    };
+                    window->installEventFilter(new WaveTaskMaskGuard(window));
+                }
+                if (window->mask() != desiredMask) {
+                    window->setMask(desiredMask);
+                    surfaceDirty = true;
+                }
                 if (auto *layerWin = LayerShellQt::Window::get(window)) {
-                    layerWin->setLayer(LayerShellQt::Window::LayerTop);
+                    if (layerWin->layer() != LayerShellQt::Window::LayerTop) {
+                        layerWin->setLayer(LayerShellQt::Window::LayerTop);
+                        surfaceDirty = true;
+                    }
                     const int bottomGap = window->height() - (y + h);
                     const int strut = h + bottomGap * 2;
                     if (bottomGap >= 0 && strut > 0 && strut < window->height()) {
@@ -118,13 +166,16 @@ stdenv.mkDerivation {
                         }
                         if (layerWin->exclusionZone() != strut) {
                             layerWin->setExclusiveZone(strut);
+                            surfaceDirty = true;
                         }
-                        const int maskTop = std::max(0, y - 6);
-                        window->setMask(QRegion(0, maskTop, window->width(), window->height() - maskTop));
-                        window->requestUpdate();
                     }
                 }
-            }'
+                if (blurChanged || surfaceDirty) {
+                    window->requestUpdate();
+                }
+            }
+            return;
+            QRegion region;'
 
             substituteInPlace "package/contents/skins/No background/Config.qml" \
               --replace-fail 'property string image: "bg.png"' 'property string imageTop: ""
@@ -185,12 +236,21 @@ stdenv.mkDerivation {
                 'readonly property int maxStep: 5' \
                 'readonly property int maxStep: 60' \
               --replace-fail \
+                '(mousePos - taskList.smoothMouse) * 0.3' \
+                '(mousePos - taskList.smoothMouse)' \
+              --replace-fail \
+                'win.requestUpdate();' \
+                ';' \
+              --replace-fail \
                 'top: parent.top' \
                 'top: parent.top; topMargin: (!tasks.vertical && Plasmoid.location === PlasmaCore.Types.BottomEdge && Plasmoid.configuration.skinName === "No background") ? -11 : 0'
 
             # Replace stretched SVG dash indicator with a crisp round macOS dot on "No background" skin
             # and disable the redundant startup loading spinner (since the icon already bounces).
             substituteInPlace package/contents/ui/Task.qml \
+              --replace-fail \
+                'duration: 200' \
+                'duration: 150' \
               --replace-fail \
                 'imagePath: (Plasmoid.configuration.skinName === "Default Plasma") ? "widgets/tasks" : tasks.skinParams.imagetask' \
                 'opacity: (Plasmoid.configuration.skinName === "No background") ? 0.0 : 1.0; imagePath: (Plasmoid.configuration.skinName === "Default Plasma") ? "widgets/tasks" : tasks.skinParams.imagetask' \

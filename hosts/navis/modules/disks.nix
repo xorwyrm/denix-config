@@ -18,6 +18,7 @@ delib.module {
         "/root/.ssh"
         "/var/lib/bluetooth"
         "/var/lib/iwd"
+        "/var/lib/NetworkManager"
         "/var/lib/nixos"
         "/var/lib/sbctl"
         "/var/lib/sddm"
@@ -25,6 +26,7 @@ delib.module {
         "/var/lib/systemd/bert"
         "/var/lib/systemd/kdump"
         "/var/lib/systemd/pstore"
+        "/var/lib/systemd/rfkill"
         "/var/lib/systemd/timers"
         "/var/lib/navis-diagnostics"
         "/var/lib/rasdaemon"
@@ -41,6 +43,9 @@ delib.module {
         "/var/lib/easyanticheat_eos"
       ];
     };
+
+    # rfkill restores radio state before local-fs.target.
+    systemd.services.systemd-rfkill.unitConfig.RequiresMountsFor = "/var/lib/systemd/rfkill";
 
     fileSystems = {
       "/" = {

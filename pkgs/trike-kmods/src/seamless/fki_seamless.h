@@ -44,19 +44,6 @@ struct fki_winsurf_info {
 #define FKI_WINSURF_GET_INFO _IOR(FKI_FB_IOC_MAGIC, 2, struct fki_winsurf_info)
 #endif
 
-/* Binary surface upload framing over XNU console mux ("@FKIS:" + hdr + payload) */
-#define FKI_XNU_SURF_PREFIX     "@FKIS:"
-#define FKI_XNU_SURF_PREFIX_LEN 6
-#define FKI_XNU_SURF_RAW        0U
-#define FKI_XNU_SURF_RLE32      1U
-
-struct fki_xnu_surf_hdr {
-	uint32_t offset;	/* byte offset inside /dev/fki-xnu-winsurf */
-	uint32_t length;	/* byte length of payload following this header */
-	uint32_t flags;		/* FKI_XNU_SURF_RAW or FKI_XNU_SURF_RLE32 */
-	uint32_t reserved;
-};
-
 /*
  * Wire-compatible 8-byte live HID input event written to /dev/fki-{xnu,nt}-input
  * (identical to scripts/xnu-input.py, XnuInput.kext, and fki_disk.sys).

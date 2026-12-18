@@ -1,0 +1,55 @@
+--- a/include/slurp.h
++++ b/include/slurp.h
+@@ -28,6 +28,7 @@
+ };
+ 
+ struct slurp_state {
++	cairo_surface_t *backdrop;
+ 	bool running;
+ 	bool edit_anchor;
+ 
+--- a/main.c
++++ b/main.c
+@@ -979,6 +979,17 @@
+ 	wl_list_init(&state.outputs);
+ 	wl_list_init(&state.seats);
+ 
++	const char *path = getenv("SLURP_BACKDROP");
++	if (path) {
++		state.backdrop = cairo_image_surface_create_from_png(path);
++		cairo_status_t error = cairo_surface_status(state.backdrop);
++		if (error != CAIRO_STATUS_SUCCESS) {
++			fprintf(stderr, "Cannot load backdrop: %s\n", cairo_status_to_string(error));
++			cairo_surface_destroy(state.backdrop);
++			return 2;
++		}
++	}
++
+ 	state.display = wl_display_connect(NULL);
+ 	if (state.display == NULL) {
+ 		fprintf(stderr, "failed to create display\n");
+@@ -1101,6 +1112,9 @@
+ 	wl_registry_destroy(state.registry);
+ 	xkb_context_unref(state.xkb_context);
+ 	wl_display_disconnect(state.display);
++	if (state.backdrop) {
++		cairo_surface_destroy(state.backdrop);
++	}
+ 
+ 	struct slurp_box *box, *box_tmp;
+ 	wl_list_for_each_safe(box, box_tmp, &state.boxes, link) {
+--- a/render.c
++++ b/render.c
+@@ -85,4 +85,12 @@
+ 			cairo_show_text(cairo, dimensions);
+ 		}
+ 	}
++
++	// Fill transparent pixels behind the finished overlay, including the selection.
++	if (state->backdrop) {
++		cairo_set_operator(cairo, CAIRO_OPERATOR_DEST_OVER);
++		cairo_set_source_surface(cairo, state->backdrop,
++			-output->logical_geometry.x, -output->logical_geometry.y);
++		cairo_paint(cairo);
++	}
+ }

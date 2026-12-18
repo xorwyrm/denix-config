@@ -186,6 +186,11 @@ void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile uns
  */
 void fki_yield(void);
 void fki_linux_runs_ext(void (*fn)(void *), void *arg);
+void fki_sleepable_run(void (*fn)(void *), void *arg);
+void *fki_mutex_create(void);
+void fki_mutex_destroy(void *mtx);
+void fki_mutex_lock(void *mtx);
+void fki_mutex_unlock(void *mtx);
 /* The host's wall clock (UTC): seconds and nanoseconds since 1970. */
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
 /*
@@ -364,6 +369,9 @@ long fki_dom_input_read(struct fki_domain *dom, void *buf, unsigned long len);
 int fki_dom_winsurf_register(struct fki_domain *dom, const char *devname, unsigned long bytes);
 void fki_dom_winsurf_unregister(struct fki_domain *dom);
 void *fki_dom_winsurf_va(struct fki_domain *dom, unsigned long *out_bytes);
+fki_u64 fki_dom_winsurf_pa(struct fki_domain *dom);
+typedef int (*fki_surface_validate_fn)(const unsigned int *pfns, unsigned int count);
+fki_u64 fki_dom_surface_table(struct fki_domain *dom, fki_surface_validate_fn validate, void *lock);
 int fki_ivshmem_slice(unsigned long offset, unsigned long bytes, fki_u64 *out_pa, void **out_va);
 
 /* Dynamic shared RAM pool (normal Linux buddy allocator, zero CMA) + Linux shrinker */

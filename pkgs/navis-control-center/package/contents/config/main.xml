@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="quickControls" type="StringList">
+      <default>dark,desktop,overview,mirror</default>
+    </entry>
+    <entry name="lightScheme" type="String">
+      <default>BreezeLight</default>
+    </entry>
+    <entry name="darkScheme" type="String">
+      <default>CatppuccinMochaGreen</default>
+    </entry>
+  </group>
+</kcfg>

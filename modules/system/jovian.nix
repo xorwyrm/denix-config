@@ -44,6 +44,16 @@ delib.module {
         # jovian.steam enables Orca screen reader by default.
         services.orca.enable = false;
 
+        # Jovian launches Steam with `-steamdeck -pipewire` everywhere. Outside
+        # Gamescope, `-pipewire` makes Steam request a ScreenCast portal session
+        # on every start, so Plasma shows a screen-share prompt. Only pass it
+        # inside Gaming Mode, where gamescope-session exports
+        # GAMESCOPE_WAYLAND_DISPLAY and provides the stream directly. The wrapper
+        # splices extraArgs unquoted into a bash `exec`, so this expands at launch.
+        programs.steam.package = lib.mkForce (pkgs.jovianPackages.steam.override {
+          extraArgs = "-steamdeck \${GAMESCOPE_WAYLAND_DISPLAY:+-pipewire}";
+        });
+
         # Keep KWallet6 and Secret Service (ksecretd) available inside Gamescope
         # Gaming Mode using Qt's offscreen platform so launchers (Epic Games
         # Launcher) and browsers (Helium) keep their keyring access and cookies.

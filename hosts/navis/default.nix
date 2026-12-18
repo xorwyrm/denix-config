@@ -55,6 +55,10 @@ delib.host {
       };
       mpd.enable = true;
       rmpc.enable = true;
+      rex = {
+        enable = true;
+        trike = true;
+      };
 
       git = {
         enable = true;

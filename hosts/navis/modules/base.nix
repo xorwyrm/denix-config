@@ -28,6 +28,7 @@ delib.module {
 
     environment = {
       systemPackages = [
+        pkgs.entire
         pkgs.sbctl
         pkgs.ssh-tpm-agent
       ];

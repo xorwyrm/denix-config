@@ -1,0 +1,955 @@
+--- a/src/blur.h
++++ b/src/blur.h
+@@ -8,6 +8,9 @@
+ #pragma once
+
+ #include "effect/effect.h"
++#if defined(GLASS_KWIN_68) && !defined(GLASS_X11)
++#include "effect/animationeffect.h"
++#endif
+ #ifndef GLASS_X11
+ #include "core/region.h"
+ #endif
+@@ -15,6 +18,7 @@
+ #include "scene/item.h"
+ #include "settings.h"
+
++#include <QElapsedTimer>
+ #include <QList>
+ #include <QStringList>
+
+@@ -44,6 +48,8 @@
+     /// contains not blurred background behind the window, it's cached.
+     std::vector<std::unique_ptr<GLTexture>> textures;
+     std::vector<std::unique_ptr<GLFramebuffer>> framebuffers;
++    std::unique_ptr<GLTexture> lensCoverage;
++    std::unique_ptr<GLFramebuffer> lensTarget;
+ };
+
+ struct BlurEffectData
+@@ -74,6 +80,15 @@
+      * Corner radius reported by the window before this effect overrides it.
+      */
+     std::optional<BorderRadius> originalCornerRadius;
++    bool barMenu = false;
++#if defined(GLASS_KWIN_68) && !defined(GLASS_X11)
++    quint64 panelMotion = 0;
++    quint64 panelFade = 0;
++    quint64 panelScale = 0;
++    QRect activePane;
++    QElapsedTimer paneMotion;
++    bool fromDetail = false;
++#endif
+ };
+
+ #ifdef GLASS_KWIN_68
+@@ -82,7 +97,12 @@
+ using DrawWindowResult = void;
+ #endif
+
++#if defined(GLASS_KWIN_68) && !defined(GLASS_X11)
++class BlurEffect : public KWin::AnimationEffect
++#else
+ class BlurEffect : public KWin::Effect
++#endif
+ {
+     Q_OBJECT
++    Q_PROPERTY(bool controlSurfaces MEMBER m_valid CONSTANT)
+
+@@ -152,12 +172,15 @@
+     QRectF dynamicCornerRect(EffectWindow *w) const;
+     BlurRegion decorationBlurRegion(const EffectWindow *w) const;
+     bool decorationSupportsBlurBehind(const EffectWindow *w) const;
+-    bool shouldBlur(const EffectWindow *w, int mask, const WindowPaintData &data) const;
++    bool shouldBlur(const EffectWindow *w, int mask, const WindowPaintData &data, bool barMenu) const;
+     enum class BlurRegionUpdateMode {
+         Unconditional,
+         IfNoContentBlurRequest,
+     };
+     void updateBlurRegion(EffectWindow *w, BlurRegionUpdateMode mode = BlurRegionUpdateMode::Unconditional);
++#if defined(GLASS_KWIN_68) && !defined(GLASS_X11)
++    void animatePanel(EffectWindow *w, bool closing);
++#endif
+     void repaintDynamicCorners();
+     void blur(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const BlurRegion &deviceRegion, WindowPaintData &data);
+     GLTexture *ensureNoiseTexture(int noiseStrength);
+@@ -180,6 +203,12 @@
+         int texUnitLocation;
+
+         int blurSizeLocation;
++        int atlasSizeLocation;
++        int backdropFeatherLocation;
++        int lensCoverageLocation;
++        int lensFinishLocation;
++        int menuScaleLocation;
++        int menuSourceLocation;
+         int edgeSizePixelsLocation;
+         int refractionStrengthLocation;
+         int refractionNormalPowLocation;
+--- a/src/blur.cpp
++++ b/src/blur.cpp
+@@ -7,6 +7,7 @@
+ */
+
+ #include "blur.h"
++#include "menuglass.h"
+ // KConfigSkeleton
+ #include "blurconfig.h"
+ #include "settings.h"
+@@ -140,6 +141,12 @@
+         m_roundedOnscreenPass.cornerRadiusLocation = m_roundedOnscreenPass.shader->uniformLocation("cornerRadius");
+         m_roundedOnscreenPass.opacityLocation = m_roundedOnscreenPass.shader->uniformLocation("opacity");
+         m_roundedOnscreenPass.texUnitLocation = m_roundedOnscreenPass.shader->uniformLocation("texUnit");
++        m_roundedOnscreenPass.atlasSizeLocation = m_roundedOnscreenPass.shader->uniformLocation("atlasSize");
++        m_roundedOnscreenPass.backdropFeatherLocation = m_roundedOnscreenPass.shader->uniformLocation("backdropFeather");
++        m_roundedOnscreenPass.lensCoverageLocation = m_roundedOnscreenPass.shader->uniformLocation("lensCoverage");
++        m_roundedOnscreenPass.lensFinishLocation = m_roundedOnscreenPass.shader->uniformLocation("lensFinish");
++        m_roundedOnscreenPass.menuScaleLocation = m_roundedOnscreenPass.shader->uniformLocation("menuScale");
++        m_roundedOnscreenPass.menuSourceLocation = m_roundedOnscreenPass.shader->uniformLocation("menuSource");
+         m_roundedOnscreenPass.blurSizeLocation = m_roundedOnscreenPass.shader->uniformLocation("blurSize");
+         m_roundedOnscreenPass.edgeSizePixelsLocation = m_roundedOnscreenPass.shader->uniformLocation("edgeSizePixels");
+         m_roundedOnscreenPass.refractionStrengthLocation = m_roundedOnscreenPass.shader->uniformLocation("refractionStrength");
+@@ -227,6 +234,10 @@
+
+     connect(effects, &EffectsHandler::windowAdded, this, &BlurEffect::slotWindowAdded);
+     connect(effects, &EffectsHandler::windowDeleted, this, &BlurEffect::slotWindowDeleted);
++#if defined(GLASS_KWIN_68) && !defined(GLASS_X11)
++    connect(effects, &EffectsHandler::windowAdded, this, [this](EffectWindow *w) { animatePanel(w, false); });
++    connect(effects, &EffectsHandler::windowClosed, this, [this](EffectWindow *w) { animatePanel(w, true); });
++#endif
+ #ifdef GLASS_X11
+     connect(effects, &EffectsHandler::screenRemoved, this, &BlurEffect::slotOutputRemoved);
+ #else
+@@ -572,6 +583,19 @@
+
+     if (content.has_value() || frame.has_value()) {
+         BlurEffectData &data = m_windows[w];
++        // xdg_popup inherits the shell's app ID and has no title. Match
++        // the two menu widgets' exact mask once per blur request.
++        data.barMenu = false;
++#ifndef GLASS_X11
++        if (content && !content->isEmpty() && !w->isDock()
++            && (windowClass == QStringLiteral("plasmashell") || windowClass == QStringLiteral("org.kde.plasmashell"))) {
++            const QRect bounds = content->boundingRect();
++            data.barMenu = bounds.topLeft().isNull() && bounds.width() >= 2 * NavisMenu::radius
++                && bounds.height() >= 2 * NavisMenu::radius && *content == Region(NavisMenu::blurRegion(bounds.size()));
++            if (data.barMenu)
++                frame.reset();
++        }
++#endif
+         data.content = content;
+         data.frame = frame;
+         data.colorMatrix = colorTransformMatrix(saturation.value_or(1.0), contrast.value_or(1.0), 1.0);
+@@ -916,7 +940,7 @@
+
+     if (auto it = m_windows.find(w); it != m_windows.end()) {
+         const std::optional<BlurRegion> &content = it->second.content;
+-        if (!m_settings.roundedCorners.ignoreContentBlurRegion || w->isDock()) {
++        if (!m_settings.roundedCorners.ignoreContentBlurRegion || w->isDock() || it->second.barMenu) {
+             if (content.has_value()) {
+                 if (content->isEmpty()) {
+ #ifdef GLASS_X11
+@@ -953,10 +977,108 @@
+     return region;
+ }
+
++enum class ControlSurface { Other, Controls, Banner, History };
++
++static ControlSurface controlSurface(const EffectWindow *w)
++{
++#ifndef GLASS_X11
++    if (!w->isDock() && w->window()->resourceClass() == QStringLiteral("org.kde.plasmashell")) {
++        const auto caption = w->window()->caption();
++        if (caption.startsWith(QStringLiteral("Control Center — Notifications")))
++            return ControlSurface::History;
++        if (caption.startsWith(QStringLiteral("Control Center — Notification")))
++            return ControlSurface::Banner;
++        if (caption.startsWith(QStringLiteral("Control Center")))
++            return ControlSurface::Controls;
++    }
++#endif
++    return ControlSurface::Other;
++}
++
++static bool hasControlBackdrop(ControlSurface surface)
++{
++    // Both pages of the shared panel have the same material. A standalone
++    // banner has no space between controls and only needs its own lens.
++    return surface == ControlSurface::Controls || surface == ControlSurface::History;
++}
++
++#if defined(GLASS_KWIN_68) && !defined(GLASS_X11)
++void BlurEffect::animatePanel(EffectWindow *w, bool closing)
++{
++    const auto surface = controlSurface(w);
++    if (!hasControlBackdrop(surface) || !effects->animationsSupported() || effects->animationTimeFactor() <= 0
++        || effects->hasActiveFullScreenEffect() || effects->isScreenLocked() || (closing && w->skipsCloseAnimation()))
++        return;
++    auto it = m_windows.find(w);
++    if (it == m_windows.end())
++        return;
++
++    // KWin retains the last submitted surface while it closes. Animate its
++    // content and the glass in the same presentation, including on focus loss.
++    const bool history = surface == ControlSurface::History;
++    const auto duration = animationTime(std::chrono::milliseconds(history ? 467 : closing ? 392 : 450));
++    auto transition = [&](quint64 &id, Attribute attr, FPx2 hidden, FPx2 shown, const QEasingCurve &curve) {
++        const auto target = closing ? hidden : shown;
++        // A second click can reverse a reveal before it has settled.
++        if (!id || !retarget(id, target, duration))
++            id = animate(w, attr, 0, duration, target, curve, 0, closing ? shown : hidden);
++    };
++    // Avoid compounding the motion with KWin's generic popup effects.
++    w->setData(closing ? WindowClosedGrabRole : WindowAddedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
++    auto &panel = it->second;
++    // The list slides at 21.4/s. Controls have a 24/s response after
++    // two 60 Hz frames of just the backdrop. Integrate the lead into
++    // the curve so that it scales with the user's animation speed.
++    QEasingCurve fade;
++    fade.setCustomType([](qreal p) -> qreal {
++        const qreal t = 10 * p;
++        return (1 - (1 + t) * std::exp(-t)) / (1 - 11 * std::exp(-10.0));
++    });
++    if (history) {
++        // Include the dismiss button and the right margin, but leave the
++        // broad transparent feather out of the travel distance.
++        const float width = w->width() - contentRegion(w).boundingRect().left() + 19;
++        transition(panel.panelMotion, Translation, FPx2(width, 0), FPx2(0.0f), fade);
++    } else {
++        QEasingCurve settle;
++        if (!closing) {
++            fade.setCustomType([](qreal p) -> qreal {
++                const qreal t = std::max(0.0, 10.8 * p - 0.8);
++                return (1 - (1 + t) * std::exp(-t)) / (1 - 11 * std::exp(-10.0));
++            });
++            // The measured corners move together by about one percent.
++            // Fit the geometry separately from the opacity of the labels.
++            settle.setCustomType([](qreal p) -> qreal {
++                const qreal t = std::max(0.0, 0.45 * p - 1.0 / 30);
++                return 1 - std::exp(-21.5 * t) * (std::cos(9.4 * t) + (21.5 / 9.4) * std::sin(9.4 * t));
++            });
++        } else {
++            settle = fade;
++        }
++        // Scale already compensates around the center of the Wayland
++        // surface. Correct that pivot for the invisible feather and the
++        // lower optical center of the controls, including on dismissal.
++        const QRect bounds = contentRegion(w).boundingRect();
++        const float dx = (w->width() * 0.5 - bounds.center().x()) * 0.01;
++        const float dy = (w->height() * 0.5 - bounds.y() - bounds.height() * 0.76) * 0.01;
++        transition(panel.panelFade, Opacity, FPx2(0.0f), FPx2(1.0f), fade);
++        transition(panel.panelScale, Scale, FPx2(1.01f), FPx2(1.0f), settle);
++        transition(panel.panelMotion, Translation, FPx2(dx, dy), FPx2(0.0f), settle);
++    }
++}
++#endif
++
+ BlurRegion BlurEffect::blurRegion(EffectWindow *w, const BorderRadius *fallbackCornerRadius) const
+ {
+     BlurRegion region = contentRegion(w, fallbackCornerRadius);
+
++#ifndef GLASS_X11
++    // Include the transparent margin in the effect item's damage and
++    // capture bounds. The Wayland blur mask still describes the lenses.
++    if (!region.isEmpty() && hasControlBackdrop(controlSurface(w)))
++        return Rect(w->contentsRect().toAlignedRect());
++#endif
++
+     if (auto it = m_windows.find(w); it != m_windows.end()) {
+         const std::optional<BlurRegion> &frame = it->second.frame;
+         if (frame.has_value()) {
+@@ -1044,7 +1166,11 @@
+ #ifdef GLASS_KWIN_67
+ void BlurEffect::prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data)
+ {
++#ifdef GLASS_KWIN_68
++    AnimationEffect::prePaintWindow(view, w, data);
++#else
+     effects->prePaintWindow(view, w, data);
++#endif
+     if (!blurRegion(w).isEmpty()) {
+         data.setTranslucent();
+     }
+@@ -1083,7 +1209,7 @@
+ #endif
+ #endif
+
+-bool BlurEffect::shouldBlur(const EffectWindow *w, int mask, const WindowPaintData &data) const
++bool BlurEffect::shouldBlur(const EffectWindow *w, int mask, const WindowPaintData &data, bool barMenu) const
+ {
+     if (effects->activeFullScreenEffect() && !w->data(WindowForceBlurRole).toBool()) {
+         return false;
+@@ -1120,7 +1246,8 @@
+     bool scaled = !qFuzzyCompare(data.xScale(), 1.0) && !qFuzzyCompare(data.yScale(), 1.0);
+     bool translated = data.xTranslation() || data.yTranslation();
+
+-    if ((scaled || (translated || (mask & PAINT_WINDOW_TRANSFORMED))) && !w->data(WindowForceBlurRole).toBool()) {
++    if ((scaled || translated || (mask & PAINT_WINDOW_TRANSFORMED)) && !w->data(WindowForceBlurRole).toBool()
++        && !barMenu && controlSurface(w) == ControlSurface::Other) {
+         return false;
+     }
+
+@@ -1180,14 +1307,16 @@
+
+     BlurEffectData &blurInfo = it->second;
+     BlurRenderData &renderInfo = blurInfo.render[m_currentOutput];
+-    if (!shouldBlur(w, mask, data)) {
++    const bool barMenu = blurInfo.barMenu;
++    if (!shouldBlur(w, mask, data, barMenu)) {
+         return;
+     }
+
++    const auto surface = controlSurface(w);
+     auto transformShape = [&](BlurRegion shape) {
+         shape.translate(w->pos().toPoint());
+         if (data.xScale() != 1 || data.yScale() != 1) {
+-            QPoint pt = shape.boundingRect().topLeft();
++            const QPoint pt = hasControlBackdrop(surface) ? w->pos().toPoint() : shape.boundingRect().topLeft();
+             BlurRegion scaledShape;
+ #ifdef GLASS_X11
+             for (const QRect &r : shape) {
+@@ -1214,11 +1343,69 @@
+     }
+     bool isOverRounded = false;
+
+-    cornerRadius = effectiveWindowCornerRadius(w, blurInfo.originalCornerRadius.value(), &isOverRounded);
+-
+-    const BlurRegion effectShape = transformShape(blurRegion(w, &cornerRadius));
+-    const BlurRegion contentShape = transformShape(contentRegion(w, &cornerRadius));
+-    const BlurRegion frameShape = effectShape - contentShape;
++    cornerRadius = barMenu
++        ? BorderRadius(NavisMenu::radius, NavisMenu::radius, NavisMenu::radius, NavisMenu::radius)
++        : effectiveWindowCornerRadius(w, blurInfo.originalCornerRadius.value(), &isOverRounded);
++
++    const auto lenses = contentRegion(w, &cornerRadius);
++    const bool backdrop = hasControlBackdrop(surface) && !lenses.isEmpty();
++    // Keep the backdrop and its framebuffer fixed while the lenses move.
++    // Scale whole tile bounds instead of quantizing a stack of one-pixel strips.
++    const auto effect = blurRegion(w, &cornerRadius);
++    const BlurRegion effectShape = backdrop ? effect.translated(w->pos().toPoint()) : transformShape(effect);
++    const BlurRegion contentShape = backdrop ? lenses.translated(w->pos().toPoint()) : transformShape(lenses);
++    const BlurRegion frameShape = backdrop ? BlurRegion{} : effectShape - contentShape;
++    // The Control Center surface can contain disjoint controls. Recover
++    // their bounds from the unclipped mask, before intersecting with damage.
++    QList<QRect> tiles;
++#ifndef GLASS_X11
++    if (frameShape.isEmpty() && (barMenu || surface != ControlSurface::Other)) {
++        for (const Rect &strip : lenses.rects()) {
++            const QRect r = strip;
++            auto it = std::find_if(tiles.begin(), tiles.end(), [&](const QRect &tile) {
++                return tile.adjusted(0, 0, 0, 1).intersects(r);
++            });
++            if (it != tiles.end()) {
++                *it |= r;
++            } else {
++                tiles.append(r);
++                if (!backdrop && tiles.size() > 32) {
++                    tiles.clear();
++                    break;
++                }
++            }
++        }
++    }
++#endif
++    float homeOpacity = 1.0f;
++    QRect activePane;
++#if defined(GLASS_KWIN_68) && !defined(GLASS_X11)
++    if (surface == ControlSurface::Controls) {
++        // A moving detail may overlap several fading controls. Its Wayland
++        // input outline is the foreground lens, the blur region contains
++        // the other lenses. A union of the two would lose their contours.
++        if (w->surface() && !w->isDeleted()) {
++            const QRect input = w->surface()->input().boundingRect().toAlignedRect();
++            const QRect bounds = lenses.boundingRect();
++            if (tiles.size() > 1 && !input.isEmpty() && input.width() < w->width()
++                && (input.height() + 2 < bounds.height() || std::abs(input.top() - bounds.top()) > 2)) {
++                if (blurInfo.activePane.isEmpty())
++                    blurInfo.paneMotion.start();
++                blurInfo.activePane = input;
++            } else {
++                blurInfo.activePane = {};
++                blurInfo.fromDetail = tiles.size() == 1;
++            }
++        }
++        activePane = blurInfo.activePane;
++        if (!activePane.isEmpty()) {
++            const float t = blurInfo.paneMotion.elapsed() / 39.0f;
++            const float weight = (1.0f + t) * std::exp(-t);
++            homeOpacity = blurInfo.fromDetail ? 1.0f - weight : weight;
++            tiles.append(activePane);
++        }
++    }
++#endif
+     const BlurPipelineSettings &contentBlurSettings = w->isDock() ? m_dockBlurSettings : m_contentBlurSettings;
+     const float blurRadius = w->isDock() ? m_dockBlurRadius : m_blurRadius;
+     const float upsampleOffset = w->isDock() ? m_dockUpsampleOffset : m_upsampleOffset;
+@@ -1285,7 +1472,48 @@
+     };
+
+     const auto effectiveEffectShape = buildEffectiveShape(effectShape);
+-    const auto effectiveContentShape = splitRenderRegions ? buildEffectiveShape(contentShape) : effectiveEffectShape;
++    auto effectiveContentShape = splitRenderRegions ? buildEffectiveShape(contentShape) : effectiveEffectShape;
++    // Keep one shared downsample/upsample pass. Only the final onscreen
++    // draw changes its local coordinate system for each group of quads.
++    struct LensDraw {
++        QRectF box;
++        int count;
++        float weight;
++    };
++    QList<LensDraw> draws;
++    const int backdropVertices = backdrop ? effectiveEffectShape.size() * 6 : 0;
++#ifndef GLASS_X11
++    if (!tiles.isEmpty()) {
++        if (!backdrop)
++            effectiveContentShape.clear();
++        for (const QRect &bounds : tiles) {
++            // A stack exposes only the last eight pixels of each lower
++            // card. Restore the contour separator, then use the full card
++            // for the lens calculation while drawing only the exposed strip.
++            const bool edge = surface == ControlSurface::History && bounds.height() <= 8 && bounds.width() > 200;
++            const QRect visible = edge ? bounds.adjusted(0, -1, 0, 0) : bounds;
++            // Round only the damage coverage. Keeping subpixel lens bounds
++            // prevents the rim from stepping independently of the glyphs.
++            const QRectF tile(w->pos().x() + visible.x() * data.xScale() + data.xTranslation(),
++                              w->pos().y() + visible.y() * data.yScale() + data.yTranslation(),
++                              visible.width() * data.xScale(), visible.height() * data.yScale());
++            const auto quads = buildEffectiveShape(Region(Rect(tile.toAlignedRect())));
++            if (quads.isEmpty()) {
++                continue;
++            }
++            // The scissor is the visible part of an emerging card. Keep
++            // the bottom of its full lens instead of rounding a short bar.
++            const bool emerging = surface == ControlSurface::History && bounds.width() > 200 && bounds.height() < 60;
++            const QRectF lens = emerging ? tile.adjusted(0, tile.height() - (edge ? 46 : 60), 0, 0) : tile;
++            const QRectF box((lens.topLeft() - backgroundRect.topLeft()) * viewport.scale(),
++                             lens.size() * viewport.scale());
++            const float weight = edge ? 0.68f : emerging ? 0.68f + 0.32f * bounds.height() / 60.0f
++                : bounds == activePane ? 1.0f : homeOpacity;
++            draws.append({box, int(quads.size()) * 6, weight});
++            effectiveContentShape.append(quads);
++        }
++    }
++#endif
+     const auto effectiveFrameShape = splitRenderRegions ? buildEffectiveShape(frameShape) : decltype(effectiveEffectShape){};
+
+     if (effectiveEffectShape.isEmpty()) {
+@@ -1455,7 +1683,7 @@
+
+     vbo->bindArrays();
+
+-    auto runBlurPass = [&](const BlurPipelineSettings &settings) -> GLTexture * {
++    auto runBlurPass = [&](const BlurPipelineSettings &settings, float depth = 1.0f) -> GLTexture * {
+         glDisable(GL_BLEND);
+         ShaderManager::instance()->pushShader(m_downsamplePass.shader.get());
+
+@@ -1503,7 +1731,21 @@
+             glActiveTexture(GL_TEXTURE0);
+             read->colorAttachment()->bind();
+
++            // At the last upsample the destination still holds the lens's
++            // first, shallow downsample. Grow the optical depth in this
++            // existing pass, without a second layer under the glass.
++            const bool developing = i == 2 && depth < 1.0f;
++            if (developing) {
++                glEnable(GL_BLEND);
++                glBlendColor(0, 0, 0, depth);
++                glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
++            }
+             vbo->draw(GL_TRIANGLES, 0, 6);
++            if (developing) {
++                glDisable(GL_BLEND);
++                glBlendColor(0, 0, 0, 0);
++                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++            }
+         }
+
+         ShaderManager::instance()->popShader();
+@@ -1513,7 +1755,17 @@
+     };
+
+     const QMatrix4x4 &colorMatrix = m_colorMatrix;
+-    const float modulation = opacity * opacity;
++    // The material fills in before the glyphs, with the directional rim
++    // only catching light once the lenses have started to take shape.
++    const float reveal = surface == ControlSurface::Controls ? std::clamp(float(opacity), 0.0f, 1.0f) : 1.0f;
++    const float modulation = backdrop ? opacity * (1.0 + 0.55 * (1.0 - opacity)) : opacity * opacity;
++    // During the brief opening settle the glass softens its own pixels
++    // before the labels appear. Fading its coverage would expose sharp
++    // desktop text through each of the cutouts.
++    const bool forming = backdrop && surface == ControlSurface::Controls
++        && !w->isDeleted() && data.xScale() > 1.0 && reveal < 1.0f;
++    const float lensOpacity = forming ? 1.0f : modulation;
++    const float lensFinish = forming ? modulation : 1.0f;
+
+     w->window()->setBorderRadius(cornerRadius);
+
+@@ -1543,14 +1795,16 @@
+ #endif
+     const BorderRadius nativeCornerRadius = cornerRadius.scaled(viewport.scale()).rounded();
+     const bool isPlasmaShellWindow = w->window()->resourceClass().compare(QStringLiteral("org.kde.plasmashell"), Qt::CaseInsensitive) == 0;
+-    const bool isRefractionExcluded =
++    // Plasma's banner role is also considered an OSD. Preserve the panel
++    // material on its cards without enabling refraction on volume OSDs.
++    const bool isRefractionExcluded = !barMenu && surface != ControlSurface::Banner && (
+         (m_settings.refraction.excludeDocks && w->isDock()) ||
+         (m_settings.refraction.excludeTooltips && w->isTooltip()) ||
+         (m_settings.refraction.excludeOSD && (w->isNotification() || w->isOnScreenDisplay())) ||
+         (m_settings.refraction.excludeWidgets && isPlasmaShellWindow) ||
+         (m_settings.refraction.excludeMenus && !w->isTooltip() &&
+             (w->isMenu() || w->isDropdownMenu() || w->isPopupMenu() || w->isPopupWindow())) ||
+-        (m_settings.refraction.excludeWindows && w->isNormalWindow() && !isPlasmaShellWindow);
++        (m_settings.refraction.excludeWindows && w->isNormalWindow() && !isPlasmaShellWindow));
+
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.mvpMatrixLocation, projectionMatrix);
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.colorMatrixLocation, colorMatrix);
+@@ -1560,7 +1814,16 @@
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.offsetLocation, combinedBlurSettings.offset * upsampleOffset);
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.boxLocation, QVector4D(nativeBox.x() + nativeBox.width() * 0.5, nativeBox.y() + nativeBox.height() * 0.5, nativeBox.width() * 0.5, nativeBox.height() * 0.5));
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.cornerRadiusLocation, nativeCornerRadius.toVector());
+-    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.opacityLocation, modulation);
++    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.atlasSizeLocation,
++        tiles.isEmpty() ? QVector2D() : QVector2D(scaledBackgroundRect.width(), scaledBackgroundRect.height()));
++    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.backdropFeatherLocation, QVector4D());
++    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.lensFinishLocation, lensFinish);
++    // Signed pixel scale selects the menu appearance. Zero keeps the
++    // regular material on every other surface sharing this shader.
++    const float menuScale = barMenu ? viewport.scale() * (QGuiApplication::palette().window().color().lightness() < 128 ? 1 : -1) : 0;
++    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.menuScaleLocation, menuScale);
++    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.menuSourceLocation, 1);
++    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.opacityLocation, lensOpacity);
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.texUnitLocation, 0);
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.blurSizeLocation, QVector2D(nativeBox.width(), nativeBox.height()));
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.edgeSizePixelsLocation, m_settings.refraction.edgeSizePixels);
+@@ -1603,6 +1866,8 @@
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.autoTintAlphaRangeLocation, QVector2D(m_settings.general.autoTintAlphaMin, m_settings.general.autoTintAlphaMax));
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.autoTintAlphaLocation, m_settings.general.autoTintAlpha ? 1 : 0);
+     auto tintStrengthForRegion = [&](bool decorationRegion) {
++        if (barMenu)
++            return 0.0f;
+         const auto resourceClass = w->window()->resourceClass();
+         const bool plasmaPopup = resourceClass.compare(QStringLiteral("org.kde.plasmashell"), Qt::CaseInsensitive) == 0;
+         if (m_settings.general.excludeWidgets && plasmaPopup) {
+@@ -1614,10 +1879,10 @@
+         if (w->isTooltip() && m_settings.general.excludeTooltips) {
+             return 0.0f;
+         }
+-        if ((w->isNotification() || w->isOnScreenDisplay()) && m_settings.general.excludeOSD) {
++        if (surface != ControlSurface::Banner && (w->isNotification() || w->isOnScreenDisplay()) && m_settings.general.excludeOSD) {
+             return 0.0f;
+         }
+-        if (m_settings.general.excludeMenus && !w->isTooltip() &&
++        if (surface != ControlSurface::Banner && m_settings.general.excludeMenus && !w->isTooltip() &&
+                 (w->isMenu() || w->isDropdownMenu() || w->isPopupMenu() || w->isPopupWindow())
+            ) {
+             return 0.0f;
+@@ -1634,20 +1899,47 @@
+     QColor glow(m_settings.general.glowColor);
+     QVector3D glowVec(glow.redF(), glow.greenF(), glow.blueF());
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.glowColorLocation, glowVec);
+-    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.glowStrengthLocation, static_cast<float>(glow.alphaF()));
++    const float reflection = std::clamp((reveal - 0.15f) / 0.6f, 0.0f, 1.0f);
++    m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.glowStrengthLocation, float(glow.alphaF()) * reflection);
+     const bool edgeLightingExcluded = (isOverRounded && w->isDock()) ||
+         (m_settings.general.edgeLightingDock && w->isDock()) ||
+         (m_settings.general.edgeLightingTooltip && w->isTooltip());
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.edgeLightingLocation, edgeLightingExcluded ? false : m_settings.general.edgeLighting);
+
+
++    auto drawLenses = [&](int vertexOffset) {
++        auto &pass = m_roundedOnscreenPass;
++        const float unit = viewport.scale() * data.yScale();
++        for (const auto &[box, count, weight] : draws) {
++            const float half = std::min(box.width(), box.height()) * 0.5;
++            // History cards keep their corners when text wraps or expands.
++            const bool notice = surface == ControlSurface::History || surface == ControlSurface::Banner;
++            const float radius = barMenu ? NavisMenu::radius * unit
++                : notice && box.height() > 28 * unit ? std::min(half, (box.width() < 200 * unit ? 12 : 22) * unit)
++                : box.height() > 110 * unit ? std::min(half, (box.width() > 300 * unit ? 22 : 35) * unit)
++                : box.width() > 3 * box.height() && box.height() > 40 * unit ? std::min(half, 25 * unit) : half;
++            if (!activePane.isEmpty())
++                pass.shader->setUniform(pass.opacityLocation, lensOpacity * weight);
++            if (surface == ControlSurface::History)
++                pass.shader->setUniform(pass.lensFinishLocation, weight);
++            pass.shader->setUniform(pass.boxLocation, QVector4D(box.center().x(), box.center().y(), box.width() * 0.5, box.height() * 0.5));
++            pass.shader->setUniform(pass.blurSizeLocation, QVector2D(box.width(), box.height()));
++            pass.shader->setUniform(pass.cornerRadiusLocation, QVector4D(radius, radius, radius, radius));
++            vbo->draw(GL_TRIANGLES, vertexOffset, count);
++            vertexOffset += count;
++        }
++    };
++
+     auto drawBlurredRegion = [&](GLTexture *blurredTexture, int vertexOffset, int currentVertexCount, float blurOffset) {
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+         m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.offsetLocation, blurOffset * m_upsampleOffset);
+         glActiveTexture(GL_TEXTURE0);
+         blurredTexture->bind();
+-        vbo->draw(GL_TRIANGLES, vertexOffset, currentVertexCount);
++        if (tiles.isEmpty())
++            vbo->draw(GL_TRIANGLES, vertexOffset, currentVertexCount);
++        else
++            drawLenses(vertexOffset);
+     };
+
+     auto drawNoiseRegion = [&](int noiseStrength, int vertexOffset, int currentVertexCount) {
+@@ -1675,12 +1967,83 @@
+     const float contentTintStrength = tintStrengthForRegion(contentShape.isEmpty() && !frameShape.isEmpty());
+     const float frameTintStrength = tintStrengthForRegion(true);
+
+-    GLTexture *contentBlurredTexture = runBlurPass(splitBlurSettings ? contentBlurSettings : combinedBlurSettings);
++    const bool drawBackdrop = backdropVertices && (surface != ControlSurface::Controls || tiles.size() > 1);
++    if (drawBackdrop && (!renderInfo.lensCoverage || renderInfo.lensCoverage->size() != scaledBackgroundRect.size())) {
++        renderInfo.lensTarget.reset();
++        renderInfo.lensCoverage = GLTexture::allocate(GL_R8, scaledBackgroundRect.size());
++        if (renderInfo.lensCoverage) {
++            renderInfo.lensCoverage->setFilter(GL_NEAREST);
++            renderInfo.lensCoverage->setWrapMode(GL_CLAMP_TO_EDGE);
++            renderInfo.lensTarget = std::make_unique<GLFramebuffer>(renderInfo.lensCoverage.get());
++        }
++    }
++    if (drawBackdrop && renderInfo.lensTarget && renderInfo.lensTarget->valid()) {
++        // Use the same clipped quads and subpixel distance field as the
++        // glass pass. Coverage is independent of the material's opacity:
++        // even a translucent moving pane must never see a second blur.
++        auto &pass = m_roundedOnscreenPass;
++        QMatrix4x4 local;
++        local.ortho(QRectF(QPointF(), scaledBackgroundRect.size()));
++        pass.shader->setUniform(pass.mvpMatrixLocation, local);
++        pass.shader->setUniform(pass.backdropFeatherLocation, QVector4D(-1, 0, 0, 0));
++        GLFramebuffer::pushFramebuffer(renderInfo.lensTarget.get());
++        glClearColor(0, 0, 0, 0);
++        glClear(GL_COLOR_BUFFER_BIT);
++        glEnable(GL_BLEND);
++        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++        drawLenses(6 + backdropVertices);
++        GLFramebuffer::popFramebuffer();
++        pass.shader->setUniform(pass.mvpMatrixLocation, projectionMatrix);
++
++        // Resolve the backdrop at the first downsample level, before the
++        // deeper glass pass reuses that buffer. No extra desktop capture.
++        const bool history = surface == ControlSurface::History;
++        const bool closing = w->isDeleted();
++        GLTexture *texture = closing ? renderInfo.textures[0].get() : runBlurPass(pipelineSettingsForStrength(0, 0));
++        const QRect inner = contentShape.boundingRect();
++        const float left = std::max(1, inner.left() - backgroundRect.left());
++        const float bottom = std::max(1, backgroundRect.bottom() - inner.bottom());
++        // The blur switches off at dismissal. The softer shadow remains
++        // attached to the moving controls until the end of the transition.
++        const float travel = history ? data.xTranslation() : 0.0f;
++        const float coverage = std::clamp(1.0f - travel / std::max(1.0f, backgroundRect.width() - left + 19.0f), 0.0f, 1.0f);
++        const float shade = history ? 0.20f * coverage : 0.10f * reveal;
++        pass.shader->setUniform(pass.backdropFeatherLocation, QVector4D(left, bottom, travel * viewport.scale(), shade));
++        pass.shader->setUniform(pass.opacityLocation, homeOpacity);
++        pass.shader->setUniform(pass.offsetLocation, float(closing ? -viewport.scale() : viewport.scale()));
++        pass.shader->setUniform(pass.lensCoverageLocation, 1);
++        glActiveTexture(GL_TEXTURE1);
++        renderInfo.lensCoverage->bind();
++        glEnable(GL_BLEND);
++        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++        glActiveTexture(GL_TEXTURE0);
++        texture->bind();
++        vbo->draw(GL_TRIANGLES, 6, backdropVertices);
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        glActiveTexture(GL_TEXTURE0);
++        pass.shader->setUniform(pass.backdropFeatherLocation, QVector4D());
++        pass.shader->setUniform(pass.opacityLocation, lensOpacity);
++    }
++
++    GLTexture *contentBlurredTexture = runBlurPass(splitBlurSettings ? contentBlurSettings : combinedBlurSettings, lensFinish);
++    if (barMenu) {
++        // Reuse the scene captured at the start of this pass for the
++        // narrow refracting bevel. The body uses the diffuse pyramid.
++        glActiveTexture(GL_TEXTURE1);
++        renderInfo.textures[0]->bind();
++        glActiveTexture(GL_TEXTURE0);
++    }
+     m_roundedOnscreenPass.shader->setUniform(m_roundedOnscreenPass.tintStrengthLocation, contentTintStrength);
+     drawBlurredRegion(contentBlurredTexture,
+-                      6,
+-                      contentVertexCount,
++                      6 + backdropVertices,
++                      contentVertexCount - backdropVertices,
+                       splitBlurSettings ? contentBlurSettings.offset : combinedBlurSettings.offset);
++    if (barMenu) {
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        glActiveTexture(GL_TEXTURE0);
++    }
+
+     if (splitRenderRegions && frameVertexCount > 0) {
+         GLTexture *frameBlurredTexture = splitBlurSettings ? runBlurPass(m_decorationBlurSettings) : contentBlurredTexture;
+@@ -1707,8 +2070,8 @@
+         }
+
+         drawNoiseRegion(splitBlurSettings ? contentBlurSettings.noiseStrength : combinedBlurSettings.noiseStrength,
+-                        6,
+-                        contentVertexCount);
++                        6 + backdropVertices,
++                        contentVertexCount - backdropVertices);
+         if (splitRenderRegions) {
+             drawNoiseRegion(splitBlurSettings ? m_decorationBlurSettings.noiseStrength : combinedBlurSettings.noiseStrength,
+                             6 + contentVertexCount,
+--- a/src/shaders/onscreen_rounded.glsl
++++ b/src/shaders/onscreen_rounded.glsl
+@@ -8,22 +8,70 @@
+ uniform vec4 cornerRadius;
+ uniform float opacity;
+ uniform vec2 blurSize;
++uniform vec2 atlasSize;
++uniform vec4 backdropFeather;
++uniform sampler2D lensCoverage;
++uniform float lensFinish;
++uniform float menuScale;
++uniform sampler2D menuSource;
+
+ in vec2 uv;
+ in vec2 vertex;
+ #include "oklab.glsl"
+ #include "glass.glsl"
+
++// The backdrop uses the first half-resolution pass. Vary the sample
++// spacing across the feather so fine detail returns progressively.
++vec4 panelBackdrop()
++{
++    vec2 inset = vec2(vertex.x - backdropFeather.z, atlasSize.y - vertex.y) / abs(offset);
++    vec2 margins = backdropFeather.xy;
++    vec2 distanceIn = inset - margins;
++    vec2 shadeRamp = smoothstep(-min(margins, vec2(136.0, 100.0)), vec2(46.0), distanceIn);
++    float shade = backdropFeather.w * opacity * shadeRamp.x * shadeRamp.y;
++    vec2 spread = smoothstep(vec2(-57.0), vec2(42.0), distanceIn);
++    float radius = spread.x * spread.y;
++    if (offset < 0.0 || radius < 0.01)
++        return vec4(0.0, 0.0, 0.0, shade);
++
++    // The binomial kernel has unit variance. Combined with the first
++    // downsample this gives a little over three logical pixels of blur.
++    const float weights[5] = float[5](1.0, 4.0, 6.0, 4.0, 1.0);
++    vec2 stepUV = vec2(3.0 * offset * radius) / atlasSize;
++    vec3 filtered = vec3(0.0);
++    for (int y = 0; y < 5; ++y) {
++        for (int x = 0; x < 5; ++x) {
++            vec2 p = uv + vec2(float(x - 2), float(y - 2)) * stepUV;
++            filtered += texture(texUnit, p).rgb * (weights[x] * weights[y]);
++        }
++    }
++    // Only blend in the sharp source where the requested radius is
++    // smaller than the prefilter. The shade extends beyond the blur.
++    float weight = opacity * smoothstep(0.01, 0.44, radius) * (1.0 - shade);
++    return vec4(filtered * (weight / 256.0), weight + shade);
++}
++
+ void main(void)
+ {
++    if (backdropFeather.x > 0.0) {
++        float coverage = texture(lensCoverage, uv).r;
++        if (coverage >= 1.0)
++            discard;
++        fragColor = panelBackdrop() * (1.0 - coverage);
++        return;
++    }
+     vec2 halfBlurSize = blurSize * 0.5;
+     float minHalfSize = min(halfBlurSize.x, halfBlurSize.y);
+
+-    vec2 position = uv * blurSize - halfBlurSize.xy;
++    vec2 position = glassPosition();
+     float dist = roundedRectangleDist(position, halfBlurSize, cornerRadius);
++    if (backdropFeather.x < 0.0) {
++        fragColor = vec4(1.0 - clamp(0.5 + dist / max(fwidth(dist), 0.001), 0.0, 1.0));
++        return;
++    }
+
+     vec4 sum = vec4(0);
+-    if (dist <= 0.0) {
++    if (dist <= 0.0 || (atlasSize.x > 0.0 && dist < 1.0)) {
+         sum = texture(texUnit, uv + vec2(-halfpixel.x * 2.0, 0.0) * offset);
+         sum += texture(texUnit, uv + vec2(-halfpixel.x, halfpixel.y) * offset) * 2.0;
+         sum += texture(texUnit, uv + vec2(0.0, halfpixel.y * 2.0) * offset);
+@@ -35,15 +83,18 @@
+         sum /= 12.0;
+     }
+
++    vec4 diffuse = sum;
+     sum = glass(sum, cornerRadius);
+
+     float f = sdfRoundedBox(vertex, box.xy, box.zw, cornerRadius);
+-    float df = fwidth(f);
+-    sum *= 1.0 - clamp(0.5 + f / df, 0.0, 1.0);
++    float coverage = 1.0 - clamp(0.5 + f / max(fwidth(f), 0.001), 0.0, 1.0);
++    sum *= coverage;
+
+     if (useOklabSaturation == 1) {
+         sum.rgb = oklabSaturate(sum.rgb, saturation);
+     }
+
+-    fragColor = sum * colorMatrix * opacity;
++    // A card reveals its tint and rim as it emerges. Its own diffuse
++    // sample stays present even when only a sliver is visible.
++    fragColor = mix(diffuse * coverage, sum * colorMatrix, lensFinish) * opacity;
+ }
+--- a/src/shaders/glass.glsl
++++ b/src/shaders/glass.glsl
+@@ -10,12 +10,23 @@
+ uniform float refractionRGBFringing;
+ uniform int physicallyBasedRefraction;
+
++vec2 glassPosition()
++{
++    if (atlasSize.x > 0.0) {
++        return (vertex - box.xy) * vec2(1.0, -1.0);
++    }
++    return uv * blurSize - blurSize * 0.5;
++}
++
+ float roundedRectangleDist(vec2 p, vec2 b, vec4 cornerRadius)
+ {
+     float r = p.x > 0.0
+         ? (p.y > 0.0 ? cornerRadius.y : cornerRadius.w)
+         : (p.y > 0.0 ? cornerRadius.x : cornerRadius.z);
+     vec2 q = abs(p) - b + r;
++    if (atlasSize.x > 0.0 && cornerRadius.x >= min(b.x, b.y)) {
++        return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
++    }
+     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+ }
+
+@@ -67,6 +78,12 @@
+         refractOffsetB = -normal.xy * (finalStrength * (1.0 - fringingFactor));
+     }
+
++    if (atlasSize.x > 0.0) {
++        vec2 tileScale = blurSize / atlasSize;
++        refractOffsetR *= tileScale;
++        refractOffsetG *= tileScale;
++        refractOffsetB *= tileScale;
++    }
+     vec2 coordR = clamp(uv - refractOffsetR, 0.0, 1.0);
+     vec2 coordG = clamp(uv - refractOffsetG, 0.0, 1.0);
+     vec2 coordB = clamp(uv - refractOffsetB, 0.0, 1.0);
+@@ -101,7 +118,7 @@
+     vec2 halfBlurSize = blurSize * 0.5;
+     float minHalfSize = min(halfBlurSize.x, halfBlurSize.y);
+
+-    vec2 position = uv * blurSize - halfBlurSize.xy;
++    vec2 position = glassPosition();
+     float dist = roundedRectangleDist(position, halfBlurSize, cornerRadius);
+
+     if (dist >= 0.0) {
+@@ -115,6 +132,14 @@
+     GlassFragment s;
+     if (refractionStrength > 0.0) {
+         vec4 r = clamp(cornerRadius * 2.0, min(64.0, minHalfSize), min(128.0, minHalfSize));
++        if (atlasSize.x > 0.0) {
++            // Sample along the actual tile normal, including the tighter
++            // continuous corners on the large controls.
++            r = cornerRadius;
++            concaveFactor = menuScale != 0.0
++                ? 0.34 * exp(dist / (2.8 * abs(menuScale)))
++                : 0.5 * exp(dist / 2.1);
++        }
+         s = physicallyBasedRefraction == 0
+             ? glassRefraction(position, halfBlurSize, r, dist, concaveFactor)
+             : snellsRefraction(position, halfBlurSize, r, minHalfSize, dist, concaveFactor);
+@@ -123,8 +148,28 @@
+     }
+
+     vec3 rgb = s.concaveFactor < 1.0 ? glassGlow(position, s) : s.color.rgb;
++    // Keep the large controls readable against light windows. Preserve the
++    // backdrop hue and diffuse the refracted image towards the interior.
++    if (menuScale != 0.0) {
++        // Roll off highlights under white text without flattening the
++        // backdrop colour into a single grey tint.
++        rgb = mix(sum.rgb, s.color.rgb, 0.22 + 0.78 * exp(dist / (5.0 * abs(menuScale))));
++        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
++        if (menuScale > 0.0) {
++            float shadow = 1.0 - smoothstep(0.08, 0.36, luma);
++            rgb = mix(rgb, vec3(luma), 0.20 * shadow);
++            rgb = vec3(0.122, 0.124, 0.130) + 0.024 * shadow + rgb * (0.90 / (1.0 + 1.72 * luma));
++        } else {
++            rgb = vec3(0.64) + rgb * 0.36;
++        }
++    } else if (atlasSize.x > 0.0) {
++        rgb = mix(sum.rgb, rgb, 0.24 + 0.63 * exp(dist / 5.4));
++        float luminance = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
++        float darken = smoothstep(0.35, 0.98, luminance);
++        rgb = rgb * (1.10 - 0.52 * darken) + vec3(0.070, 0.076, 0.085) * (1.0 - darken);
++    }
+     vec3 untinted = rgb;
+     s.color.rgb = mix(rgb, tintColor, adjustedTintStrength(tintStrength, rgb));
+     vec3 final = glassOutline(position, s, untinted);
+-    return roundedRectangle(uv * blurSize, final, cornerRadius);
++    return roundedRectangle(position + halfBlurSize, final, cornerRadius);
+ }
+--- a/src/shaders/snells-glass.glsl
++++ b/src/shaders/snells-glass.glsl
+@@ -51,7 +51,7 @@
+     float cornerWeight = dot(normalizedPos, normalizedPos) * refractionOffsetStrength;
+     surfaceNormal += normalizedPos * concaveFactor * cornerWeight;
+
+-    vec2 uvScale = 1.0 / blurSize;
++    vec2 uvScale = 1.0 / (atlasSize.x > 0.0 ? atlasSize : blurSize);
+     vec2 lensShift = -surfaceNormal * lensMagnitude * uvScale;
+
+     float effectiveBodyReach = min(bodyRefractionReach, minHalfSize);
+@@ -70,6 +70,18 @@
+
+     float refractionMagnitude = lensMagnitude * refractionStrength;
+     vec4 color = processSample(texUnit, uv, glassNormal, ior, refractionRGBFringing, refractionMagnitude, uvScale, lensShift);
++    if (menuScale != 0.0 && dist > -7.0 * abs(menuScale)) {
++        // The bevel retains more of the refracted scene than the broad
++        // frosted interior. Filter along the same ray as the green sample.
++        vec2 bent = uv + lensShift - outwardDir * refractionMagnitude * uvScale;
++        vec2 spread = (1.25 * abs(menuScale) - 0.22 * dist) * uvScale;
++        vec2 other = vec2(spread.x, -spread.y);
++        vec3 edge = texture(menuSource, clamp(bent + spread, 0.0, 1.0)).rgb
++                  + texture(menuSource, clamp(bent - spread, 0.0, 1.0)).rgb
++                  + texture(menuSource, clamp(bent + other, 0.0, 1.0)).rgb
++                  + texture(menuSource, clamp(bent - other, 0.0, 1.0)).rgb;
++        color.rgb = mix(color.rgb, edge * 0.25, 0.48 * exp(dist / (2.2 * abs(menuScale))));
++    }
+
+     return GlassFragment(color, dist, concaveFactor);
+ }
+--- a/src/shaders/rim.glsl
++++ b/src/shaders/rim.glsl
+@@ -52,6 +52,40 @@
+ {
+     vec3 outline = s.color.rgb;
+     vec2 halfSize = blurSize * 0.5;
++    if (menuScale != 0.0 && rimGlow == 1) {
++        // A narrow overhead reflection follows the bend of the menu,
++        // fading almost completely along the walls and lower lip.
++        float depth = -s.dist / abs(menuScale);
++        vec2 q = max(abs(position) - halfSize + cornerRadius.x, vec2(0.0));
++        vec2 normal = sign(position) * q / max(length(q), 0.001);
++        float light = max(dot(normal, vec2(-0.32, 0.947)), 0.0);
++        // Leave the first half-pixel to the window shadow. The glint
++        // sits just inside it, even at fractional output scales.
++        float line = exp(-pow(abs(depth - 1.08) / 0.65, 2.0));
++        float shoulder = exp(-pow(abs(depth - 1.55) / 2.1, 2.0));
++        float sheen = (0.10 + 0.65 * light * light) * line + 0.12 * light * shoulder;
++        outline *= 1.0 - (0.24 - 0.16 * light) * exp(-depth / 0.84);
++        return mix(outline, glowColor, clamp(glowStrength * sheen, 0.0, 1.0));
++    }
++    if (atlasSize.x > 0.0 && rimGlow == 1) {
++        // In the menu, the rim is a pair of directional reflections. It
++        // rolls off at the sides instead of tracing a solid white stroke.
++        float depth = max(-s.dist, 0.0);
++        vec2 q = abs(position) - halfSize + cornerRadius.x;
++        vec2 normal = normalize(max(q, vec2(0.0)) + vec2(0.0001)) * sign(position);
++        vec2 p = position / halfSize;
++        float light = abs(dot(normal, normalize(vec2(0.27, 0.963))));
++        float diagonal = 0.76 + 0.24 * cos(3.2 * p.x - 0.93 * p.y);
++        float highlight = (0.23 + 1.08 * pow(light, 2.1)) * diagonal;
++        float line = exp(-pow(abs(depth - 0.68) / 0.76, 2.0));
++        float shoulder = exp(-pow(abs(depth - 1.65) / 2.45, 2.0));
++        float reflection = glowStrength * (highlight * line + (0.12 + 0.11 * light) * shoulder);
++        vec3 tint = clamp(0.52 * glowColor + 1.23 * untinted, 0.0, 1.0);
++        // A narrow, low-contrast dark meniscus separates adjacent bright
++        // surfaces. It lies inside the lens and never spans the gaps.
++        outline *= 1.0 - (0.30 - 0.12 * light) * exp(-depth / 0.92);
++        return mix(outline, tint, clamp(reflection, 0.0, 1.0));
++    }
+     float bevelScale = physicallyBasedRefraction == 1 ? refractionBevelIntensity : 1.0;
+     float edgeBand = max(clamp(edgeSizePixels, 0.1, min(halfSize.x, halfSize.y) * 0.9) * bevelScale * rimAdaptMultiplier, 0.1);
+     float width = rimAdaptToRefraction == 1 ? edgeBand / 3.5 : rimWidth;

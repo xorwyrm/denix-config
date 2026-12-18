@@ -6,7 +6,7 @@
   ...
 }: let
   gtk3CatppuccinCss = ''
-    /* Catppuccin Mocha colours over GTK 3's native Adwaita layout. */
+    /* Catppuccin Mocha colours for GTK 3. */
     @define-color theme_bg_color #1e1e2e;
     @define-color theme_fg_color #cdd6f4;
     @define-color theme_base_color #181825;
@@ -38,10 +38,7 @@
   '';
 
   gtk4CatppuccinCss = ''
-    /*
-     * Catppuccin Mocha colours over GTK 4/libadwaita's native layout.
-     * Only semantic colours are changed; widget geometry remains Adwaita.
-     */
+    /* Catppuccin Mocha colours for GTK 4 and libadwaita. */
     @define-color window_bg_color #1e1e2e;
     @define-color window_fg_color #cdd6f4;
 
@@ -156,8 +153,8 @@ in
         # KDE's kde-gtk-config rewrites ~/.gtkrc-2.0 on login; overwrite it on switch.
         gtk2.force = true;
 
-        # GTK 4/libadwaita uses its native styling and reads dark mode from
-        # the desktop preference written by the GTK 3 configuration.
+        # GTK 4/libadwaita reads dark mode from the desktop preference
+        # written by the GTK 3 configuration.
         gtk3 = {
           extraConfig = lib.optionalAttrs myconfig.home.hyprland.enable {
             "gtk-decoration-layout" = ":";

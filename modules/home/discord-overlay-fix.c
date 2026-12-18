@@ -1,11 +1,15 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <wayland-client-core.h>
 
 #define MAX_OVERLAY_ENTRIES 32
@@ -56,6 +60,26 @@ static _Atomic(proxy_destroy_fn) g_real_proxy_destroy = NULL;
 static _Atomic(proxy_destroy_fn) g_real_wrapper_destroy = NULL;
 static _Atomic(proxy_get_class_fn) g_real_get_class = NULL;
 
+#ifdef DISCORD_VIDEO_PROBE_WRAPPER
+typedef int (*pidfd_spawn_fn)(
+    int *__restrict, const char *__restrict,
+    const posix_spawn_file_actions_t *__restrict,
+    const posix_spawnattr_t *__restrict,
+    char *const[__restrict_arr], char *const[__restrict_arr]);
+typedef int (*posix_spawn_fn)(
+    pid_t *__restrict, const char *__restrict,
+    const posix_spawn_file_actions_t *__restrict,
+    const posix_spawnattr_t *__restrict,
+    char *const[__restrict_arr], char *const[__restrict_arr]);
+typedef int (*execvp_fn)(const char *, char *const[]);
+
+static _Atomic(pidfd_spawn_fn) g_real_pidfd_spawnp = NULL;
+static _Atomic(pidfd_spawn_fn) g_real_pidfd_spawn = NULL;
+static _Atomic(posix_spawn_fn) g_real_posix_spawnp = NULL;
+static _Atomic(posix_spawn_fn) g_real_posix_spawn = NULL;
+static _Atomic(execvp_fn) g_real_execvp = NULL;
+#endif
+
 static pthread_mutex_t g_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static struct overlay_entry g_entries[MAX_OVERLAY_ENTRIES];
 
@@ -73,7 +97,18 @@ static dlsym_fn get_real_dlsym(void) {
 
 __attribute__((constructor))
 static void init_real_dlsym(void) {
-    (void)get_real_dlsym();
+    dlsym_fn real_dlsym = get_real_dlsym();
+#ifdef DISCORD_VIDEO_PROBE_WRAPPER
+    if (real_dlsym) {
+        atomic_store_explicit(&g_real_pidfd_spawnp, (pidfd_spawn_fn)real_dlsym(RTLD_NEXT, "pidfd_spawnp"), memory_order_release);
+        atomic_store_explicit(&g_real_pidfd_spawn, (pidfd_spawn_fn)real_dlsym(RTLD_NEXT, "pidfd_spawn"), memory_order_release);
+        atomic_store_explicit(&g_real_posix_spawnp, (posix_spawn_fn)real_dlsym(RTLD_NEXT, "posix_spawnp"), memory_order_release);
+        atomic_store_explicit(&g_real_posix_spawn, (posix_spawn_fn)real_dlsym(RTLD_NEXT, "posix_spawn"), memory_order_release);
+        atomic_store_explicit(&g_real_execvp, (execvp_fn)real_dlsym(RTLD_NEXT, "execvp"), memory_order_release);
+    }
+#else
+    (void)real_dlsym;
+#endif
 }
 
 static bool proxy_has_class(struct wl_proxy *proxy, const char *expected) {
@@ -405,3 +440,147 @@ void *dlsym(void *handle, const char *symbol) {
 
     return sym;
 }
+
+#ifdef DISCORD_VIDEO_PROBE_WRAPPER
+static bool is_video_codec_probe(const char *path) {
+    if (!path) {
+        return false;
+    }
+    static const char suffix[] = "/video-codec-probe";
+    size_t plen = strlen(path);
+    size_t slen = sizeof(suffix) - 1;
+    if (plen == slen - 1 && strcmp(path, suffix + 1) == 0) {
+        return true;
+    }
+    return plen >= slen && strcmp(path + plen - slen, suffix) == 0;
+}
+
+static bool build_wrapped_probe_argv(
+    const char *real_path,
+    char *const argv[],
+    char **out_argv,
+    size_t out_cap) {
+    if (!argv || out_cap < 3) {
+        return false;
+    }
+    size_t n = 0;
+    while (argv[n] != NULL) {
+        n++;
+        if (n + 2 >= out_cap) {
+            return false;
+        }
+    }
+    out_argv[0] = (char *)DISCORD_VIDEO_PROBE_WRAPPER;
+    out_argv[1] = (char *)real_path;
+    for (size_t i = 1; i < n; i++) {
+        out_argv[i + 1] = argv[i];
+    }
+    out_argv[n > 0 ? n + 1 : 2] = NULL;
+    return true;
+}
+
+int pidfd_spawnp(
+    int *__restrict pidfd,
+    const char *__restrict file,
+    const posix_spawn_file_actions_t *__restrict facts,
+    const posix_spawnattr_t *__restrict attrp,
+    char *const argv[__restrict_arr],
+    char *const envp[__restrict_arr]) {
+    pidfd_spawn_fn real = atomic_load_explicit(&g_real_pidfd_spawnp, memory_order_acquire);
+    if (!real) {
+        real = (pidfd_spawn_fn)get_real_dlsym()(RTLD_NEXT, "pidfd_spawnp");
+        atomic_store_explicit(&g_real_pidfd_spawnp, real, memory_order_release);
+    }
+    if (!real) {
+        return ENOSYS;
+    }
+    char *wrapped[64];
+    if (is_video_codec_probe(file) && build_wrapped_probe_argv(file, argv, wrapped, 64)) {
+        return real(pidfd, DISCORD_VIDEO_PROBE_WRAPPER, facts, attrp, wrapped, envp);
+    }
+    return real(pidfd, file, facts, attrp, argv, envp);
+}
+
+int pidfd_spawn(
+    int *__restrict pidfd,
+    const char *__restrict path,
+    const posix_spawn_file_actions_t *__restrict facts,
+    const posix_spawnattr_t *__restrict attrp,
+    char *const argv[__restrict_arr],
+    char *const envp[__restrict_arr]) {
+    pidfd_spawn_fn real = atomic_load_explicit(&g_real_pidfd_spawn, memory_order_acquire);
+    if (!real) {
+        real = (pidfd_spawn_fn)get_real_dlsym()(RTLD_NEXT, "pidfd_spawn");
+        atomic_store_explicit(&g_real_pidfd_spawn, real, memory_order_release);
+    }
+    if (!real) {
+        return ENOSYS;
+    }
+    char *wrapped[64];
+    if (is_video_codec_probe(path) && build_wrapped_probe_argv(path, argv, wrapped, 64)) {
+        return real(pidfd, DISCORD_VIDEO_PROBE_WRAPPER, facts, attrp, wrapped, envp);
+    }
+    return real(pidfd, path, facts, attrp, argv, envp);
+}
+
+int posix_spawnp(
+    pid_t *__restrict pid,
+    const char *__restrict file,
+    const posix_spawn_file_actions_t *__restrict facts,
+    const posix_spawnattr_t *__restrict attrp,
+    char *const argv[__restrict_arr],
+    char *const envp[__restrict_arr]) {
+    posix_spawn_fn real = atomic_load_explicit(&g_real_posix_spawnp, memory_order_acquire);
+    if (!real) {
+        real = (posix_spawn_fn)get_real_dlsym()(RTLD_NEXT, "posix_spawnp");
+        atomic_store_explicit(&g_real_posix_spawnp, real, memory_order_release);
+    }
+    if (!real) {
+        return ENOSYS;
+    }
+    char *wrapped[64];
+    if (is_video_codec_probe(file) && build_wrapped_probe_argv(file, argv, wrapped, 64)) {
+        return real(pid, DISCORD_VIDEO_PROBE_WRAPPER, facts, attrp, wrapped, envp);
+    }
+    return real(pid, file, facts, attrp, argv, envp);
+}
+
+int posix_spawn(
+    pid_t *__restrict pid,
+    const char *__restrict path,
+    const posix_spawn_file_actions_t *__restrict facts,
+    const posix_spawnattr_t *__restrict attrp,
+    char *const argv[__restrict_arr],
+    char *const envp[__restrict_arr]) {
+    posix_spawn_fn real = atomic_load_explicit(&g_real_posix_spawn, memory_order_acquire);
+    if (!real) {
+        real = (posix_spawn_fn)get_real_dlsym()(RTLD_NEXT, "posix_spawn");
+        atomic_store_explicit(&g_real_posix_spawn, real, memory_order_release);
+    }
+    if (!real) {
+        return ENOSYS;
+    }
+    char *wrapped[64];
+    if (is_video_codec_probe(path) && build_wrapped_probe_argv(path, argv, wrapped, 64)) {
+        return real(pid, DISCORD_VIDEO_PROBE_WRAPPER, facts, attrp, wrapped, envp);
+    }
+    return real(pid, path, facts, attrp, argv, envp);
+}
+
+int execvp(const char *file, char *const argv[]) {
+    execvp_fn real = atomic_load_explicit(&g_real_execvp, memory_order_acquire);
+    if (!real) {
+        real = (execvp_fn)get_real_dlsym()(RTLD_NEXT, "execvp");
+        atomic_store_explicit(&g_real_execvp, real, memory_order_release);
+    }
+    if (!real) {
+        errno = ENOSYS;
+        return -1;
+    }
+    char *wrapped[64];
+    if (is_video_codec_probe(file) && build_wrapped_probe_argv(file, argv, wrapped, 64)) {
+        return real(DISCORD_VIDEO_PROBE_WRAPPER, wrapped);
+    }
+    return real(file, argv);
+}
+#endif

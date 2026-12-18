@@ -120,10 +120,21 @@ url = "xor:draconisplusplus-plugins"
 type = "fetch"
 url = "xor:difftastic"
 
+[inputs.apps.entire-src]
+type = "fetch"
+url = "github:entireio/cli"
+tag = "v{version}"
+
 # Not following our nixpkgs so release builds hit grimoire.cachix.org.
 [inputs.apps.grimoire]
 exclude_follow = ["nixpkgs"]
 url = "github:Slush97/grimoire/stable"
+
+[inputs.apps.helium-src]
+type = "fixed"
+url = "https://github.com/imputnet/helium-linux/releases/download/{tag}/helium-{tag}-x86_64_linux.tar.xz"
+tag = "{version}"
+unpack = "file"
 
 [inputs.apps.jellyfin-src]
 type = "fetch"
@@ -136,6 +147,11 @@ url = "github:jellyfin/jellyfin-web"
 [inputs.apps.nixvim]
 exclude_follow = ["nixpkgs"]
 url = "xor:nixvim-new"
+
+# Rex's own flake: the prebuilt release with its home-manager module. The
+# channel URL locks to that release's permanent URL.
+[inputs.apps.rex]
+url = "https://pkgs.superlogical.com/rex/nix/stable.tar.gz"
 
 # Host-specific services
 # Tangled's own flake, for the knot on argo. Not following our nixpkgs:

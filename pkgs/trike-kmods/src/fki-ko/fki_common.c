@@ -285,6 +285,65 @@ void fki_linux_runs_ext(void (*fn)(void *), void *arg)
 }
 EXPORT_SYMBOL(fki_linux_runs_ext);
 
+struct fki_sleep_args {
+	void (*fn)(void *);
+	void *arg;
+};
+
+static void fki_sleepable_body(void *p)
+{
+	struct fki_sleep_args *a = p;
+
+	local_irq_enable();
+	preempt_enable();
+	a->fn(a->arg);
+	preempt_disable();
+	local_irq_disable();
+}
+
+void fki_sleepable_run(void (*fn)(void *), void *arg)
+{
+	if (!in_interrupt() && irqs_disabled()) {
+		struct fki_sleep_args a = { fn, arg };
+		fki_linux_runs(fki_sleepable_body, &a);
+	} else {
+		fn(arg);
+	}
+}
+EXPORT_SYMBOL(fki_sleepable_run);
+
+void *fki_mutex_create(void)
+{
+	struct mutex *m = kmalloc(sizeof(*m), GFP_KERNEL);
+	if (m)
+		mutex_init(m);
+	return m;
+}
+EXPORT_SYMBOL(fki_mutex_create);
+
+void fki_mutex_destroy(void *mtx)
+{
+	if (mtx) {
+		mutex_destroy((struct mutex *)mtx);
+		kfree(mtx);
+	}
+}
+EXPORT_SYMBOL(fki_mutex_destroy);
+
+void fki_mutex_lock(void *mtx)
+{
+	if (mtx)
+		mutex_lock((struct mutex *)mtx);
+}
+EXPORT_SYMBOL(fki_mutex_lock);
+
+void fki_mutex_unlock(void *mtx)
+{
+	if (mtx)
+		mutex_unlock((struct mutex *)mtx);
+}
+EXPORT_SYMBOL(fki_mutex_unlock);
+
 struct fki_idle_args {
 	struct fki_domain *dom;
 	fki_u64 ns;

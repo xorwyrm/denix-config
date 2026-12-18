@@ -27,3 +27,9 @@ SYM_FUNC_END(fki_run_on_stack)
 SYM_FUNC_START(fki_early_ret)
 	RET
 SYM_FUNC_END(fki_early_ret)
+
+/* Early return target that makes the probed function return 1 (fixup_exception). */
+SYM_FUNC_START(fki_ret1)
+	movl	$1, %eax
+	RET
+SYM_FUNC_END(fki_ret1)

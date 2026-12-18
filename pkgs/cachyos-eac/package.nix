@@ -9,10 +9,10 @@
 }: let
   repoBase = "https://mirror.cachyos.org/repo/x86_64/cachyos";
 
-  kernelVersion = "7.3.5";
-  kernelRelease = "2";
+  kernelVersion = "7.3.7";
+  kernelRelease = "3";
   modDirVersion = "${kernelVersion}-${kernelRelease}-cachyos-eac";
-  nvidiaVersion = "620.73.04";
+  nvidiaVersion = "620.85.02";
   systemdBootVersion = "262.2_1-1";
   signingKeyVersion = "1-2";
 
@@ -28,12 +28,12 @@
 
   kernelPkg = fetchurl {
     url = "${repoBase}/linux-cachyos-eac-${kernelVersion}-${kernelRelease}-x86_64.pkg.tar.zst";
-    hash = "sha256-i5PoJSXsbmdX1rHY+yLGG0cJ+7YjmuqZEX6d+ZIHi/k=";
+    hash = "sha256-HwFpVfMGTW0ui8KSYP62ps7hXAXOqGVqk1t1kNNNTMM=";
   };
 
   nvidiaOpenPkg = fetchurl {
     url = "${repoBase}/linux-cachyos-eac-nvidia-open-${kernelVersion}-${kernelRelease}-x86_64.pkg.tar.zst";
-    hash = "sha256-HiU8372EjQTFLmm78gefNkCI6oF5v3FtxU/+POnTZb4=";
+    hash = "sha256-3/l5p9AWC3tlnOW2xQ3ph7cXsAZ+ZGPOTxk/2hcqjfA=";
   };
 
   signingKey = stdenvNoCC.mkDerivation {
